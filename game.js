@@ -1,4 +1,4 @@
-/* Nova Swarm — original game. All code, art and sound are generated procedurally. */
+/* Novahive — original game. All code, art and sound are generated procedurally. */
 (() => {
   'use strict';
 
@@ -641,7 +641,7 @@
     overlay(0.45);
     const t = performance.now() / 1000;
     text('NOVA', W / 2, H * 0.27, 64 * UI, '#3fd0ff', 900);
-    text('SWARM', W / 2, H * 0.27 + 58 * UI, 64 * UI, '#ffffff', 900);
+    text('HIVE', W / 2, H * 0.27 + 58 * UI, 64 * UI, '#ffffff', 900);
     text('Conquer the stars, one swarm at a time', W / 2, H * 0.27 + 108 * UI, 16 * UI, 'rgba(255,255,255,0.75)', 500);
     const bw = 220 * UI, bh = 58 * UI, bx = (W - bw) / 2, by = H * 0.58;
     const pulse = 1 + Math.sin(t * 3) * 0.03;
