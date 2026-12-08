@@ -1,0 +1,735 @@
+/* Nova Swarm — original game. All code, art and sound are generated procedurally. */
+(() => {
+  'use strict';
+
+  // ---------- Platform adapter (CrazyGames SDK v3 only on crazygames domains) ----------
+  const Platform = {
+    sdk: null, ready: false, adPlaying: false, loaded: false, sdkMute: false,
+    init() {
+      if (!/crazygames/.test(location.hostname)) return;
+      const s = document.createElement('script');
+      s.src = 'https://sdk.crazygames.com/crazygames-sdk-v3.js';
+      s.onload = async () => {
+        try {
+          await window.CrazyGames.SDK.init(); this.sdk = window.CrazyGames.SDK; this.ready = true;
+          if (this.loaded) { try { this.sdk.game.loadingStop(); } catch (e) {} }
+          try {
+            const st = this.sdk.game.settings; this.sdkMute = !!(st && st.muteAudio); Sound.apply();
+            this.sdk.game.addSettingsChangeListener((ns) => { this.sdkMute = !!(ns && ns.muteAudio); Sound.apply(); });
+          } catch (e) {}
+        } catch (e) { /* offline */ }
+      };
+      document.head.appendChild(s);
+    },
+    loadingStop() { this.loaded = true; try { this.ready && this.sdk.game.loadingStop(); } catch (e) {} },
+    gameplayStart() { try { this.ready && this.sdk.game.gameplayStart(); } catch (e) {} },
+    gameplayStop() { try { this.ready && this.sdk.game.gameplayStop(); } catch (e) {} },
+    happytime() { try { this.ready && this.sdk.game.happytime(); } catch (e) {} },
+    midgameAd(done) {
+      if (!this.ready) return done();
+      let fin = false, started = false;
+      const end = () => { if (fin) return; fin = true; this.adPlaying = false; Sound.setAdMute(false); done(); };
+      setTimeout(() => { if (!started) end(); }, 4000);
+      try {
+        this.sdk.ad.requestAd('midgame', {
+          adStarted: () => { started = true; this.adPlaying = true; Sound.setAdMute(true); },
+          adFinished: end, adError: end
+        });
+      } catch (e) { end(); }
+    }
+  };
+  Platform.init();
+
+  const store = {
+    get(k, d) { try { const v = localStorage.getItem('novaswarm_' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem('novaswarm_' + k, JSON.stringify(v)); } catch (e) {} }
+  };
+
+  // ---------- Sound ----------
+  const Sound = {
+    ctx: null, master: null, muted: store.get('muted', false), adMuted: false, lastBlip: 0,
+    ensure() {
+      if (this.ctx) { if (this.ctx.state === 'suspended') this.ctx.resume(); return; }
+      const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+      this.ctx = new AC(); this.master = this.ctx.createGain(); this.master.connect(this.ctx.destination); this.apply();
+    },
+    apply() { if (this.master) this.master.gain.value = (this.muted || this.adMuted || Platform.sdkMute) ? 0 : 0.45; },
+    setAdMute(m) { this.adMuted = m; this.apply(); },
+    toggle() { this.muted = !this.muted; store.set('muted', this.muted); this.apply(); },
+    tone(f, d, type = 'sine', v = 0.25, slide = 0, delay = 0) {
+      if (!this.ctx) return;
+      const t = this.ctx.currentTime + delay, o = this.ctx.createOscillator(), g = this.ctx.createGain();
+      o.type = type; o.frequency.setValueAtTime(f, t);
+      if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, f + slide), t + d);
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(v, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + d);
+      o.connect(g); g.connect(this.master); o.start(t); o.stop(t + d + 0.03);
+    },
+    noise(d, v = 0.15, f = 1200) {
+      if (!this.ctx) return;
+      const t = this.ctx.currentTime, n = Math.floor(this.ctx.sampleRate * d), b = this.ctx.createBuffer(1, n, this.ctx.sampleRate), a = b.getChannelData(0);
+      for (let i = 0; i < n; i++) a[i] = (Math.random() * 2 - 1) * (1 - i / n);
+      const s = this.ctx.createBufferSource(), fl = this.ctx.createBiquadFilter(), g = this.ctx.createGain();
+      s.buffer = b; fl.type = 'bandpass'; fl.frequency.value = f; g.gain.value = v;
+      s.connect(fl); fl.connect(g); g.connect(this.master); s.start(t);
+    },
+    send() { this.noise(0.25, 0.12, 900); this.tone(320, 0.18, 'triangle', 0.12, 260); },
+    select() { this.tone(660, 0.07, 'sine', 0.12); },
+    capture(mine) { if (mine) { this.tone(523, 0.12, 'triangle', 0.2); this.tone(784, 0.18, 'triangle', 0.2, 0, 0.08); } else { this.tone(300, 0.25, 'sawtooth', 0.08, -120); } },
+    pop() { const now = performance.now(); if (now - this.lastBlip < 45) return; this.lastBlip = now; this.tone(900 + Math.random() * 500, 0.04, 'sine', 0.035); },
+    win() { [523, 659, 784, 1046].forEach((f, i) => this.tone(f, 0.25, 'triangle', 0.2, 0, i * 0.11)); },
+    lose() { [392, 330, 262].forEach((f, i) => this.tone(f, 0.32, 'sawtooth', 0.09, -20, i * 0.16)); },
+    click() { this.tone(520, 0.05, 'square', 0.06); }
+  };
+
+  // ---------- Canvas ----------
+  const cv = document.getElementById('c'), g = cv.getContext('2d');
+  let W = 0, H = 0, DPR = 1, CX = 0, CY = 0, R = 300, UI = 1;
+  let bg = null;
+  function resize() {
+    DPR = Math.min(2, window.devicePixelRatio || 1);
+    W = window.innerWidth; H = window.innerHeight;
+    cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+    g.setTransform(DPR, 0, 0, DPR, 0, 0);
+    UI = Math.max(0.75, Math.min(1.3, Math.min(W, H) / 600));
+    const top = 56 * UI, bottom = 74 * UI;
+    CX = W / 2; CY = top + (H - top - bottom) / 2;
+    R = Math.min(W * 0.47, (H - top - bottom) * 0.5);
+    buildBg();
+    if (level) layoutPlanets(0);
+  }
+  function buildBg() {
+    bg = document.createElement('canvas'); bg.width = Math.max(1, Math.round(W * DPR)); bg.height = Math.max(1, Math.round(H * DPR));
+    const b = bg.getContext('2d'); b.setTransform(DPR, 0, 0, DPR, 0, 0);
+    const gr = b.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, Math.max(W, H) * 0.75);
+    gr.addColorStop(0, '#0d1433'); gr.addColorStop(1, '#03050e'); b.fillStyle = gr; b.fillRect(0, 0, W, H);
+    let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    for (let i = 0; i < 3; i++) {
+      const x = rnd() * W, y = rnd() * H, r = (0.3 + rnd() * 0.4) * Math.max(W, H);
+      const ng = b.createRadialGradient(x, y, 0, x, y, r);
+      const hue = [220, 280, 190][i];
+      ng.addColorStop(0, `hsla(${hue},70%,40%,0.10)`); ng.addColorStop(1, 'rgba(0,0,0,0)');
+      b.fillStyle = ng; b.fillRect(0, 0, W, H);
+    }
+    for (let i = 0; i < (W * H) / 2200; i++) {
+      const a = rnd(); b.fillStyle = `rgba(255,255,255,${0.15 + a * 0.6})`;
+      const s = a > 0.97 ? 1.6 : 0.9; b.fillRect(rnd() * W, rnd() * H, s, s);
+    }
+  }
+  window.addEventListener('resize', resize);
+
+  // ---------- Game data ----------
+  const COLORS = ['#9aa3b8', '#3fd0ff', '#ff5470', '#ffb43a', '#b77bff'];   // 0 neutral, 1 player, 2-4 AI
+  const RGB = [[154, 163, 184], [63, 208, 255], [255, 84, 112], [255, 180, 58], [183, 123, 255]];
+  const NAMES = ['', 'You', 'Crimson', 'Amber', 'Violet'];
+  const MAXU = 4000;
+  const ux = new Float32Array(MAXU), uy = new Float32Array(MAXU), uvx = new Float32Array(MAXU), uvy = new Float32Array(MAXU);
+  const uo = new Int8Array(MAXU), ut = new Int16Array(MAXU), udead = new Uint8Array(MAXU);
+  let un = 0;
+
+  let level = 0, planets = [], hazard = null, time = 0, state = 'menu', selected = new Set(), pct = 0.5;
+  let unlocked = store.get('unlocked', 1), stars = store.get('stars', {});
+  let aiState = [], endTimer = 0, result = null, totalPlayed = 0, flashes = [], hintT = 0, sendsMade = 0;
+  const NLEVELS = 40;
+
+  function rng(seed) { let s = seed >>> 0 || 1; return () => { s ^= s << 13; s >>>= 0; s ^= s >> 17; s ^= s << 5; s >>>= 0; return s / 4294967296; }; }
+
+  function levelSpec(n) {
+    const ai = n <= 5 ? 1 : n <= 16 ? 2 : 3;
+    const np = Math.min(18, 7 + Math.floor(n * 0.45) + (ai - 1));
+    const moving = n >= 3;
+    const hole = n >= 8 && n % 4 === 0;
+    const diff = Math.min(1, (n - 1) / 30);           // 0 .. 1
+    return { ai, np, moving, hole, diff, seed: 1000 + n * 7919 };
+  }
+
+  function makeLevel(n) {
+    const sp = levelSpec(n), r = rng(sp.seed);
+    planets = []; un = 0; selected.clear(); flashes = []; time = 0; result = null; endTimer = 0; sendsMade = 0;
+    hazard = sp.hole ? { kind: 'hole', r: 0.07 } : { kind: 'sun', r: 0.075 };
+    const players = 1 + sp.ai;
+    // home planets: same orbit, evenly spaced
+    const homeOrbit = 0.72 + r() * 0.12, base = r() * Math.PI * 2;
+    for (let i = 0; i < players; i++) {
+      const a = base + (i / players) * Math.PI * 2;
+      planets.push({ orbit: homeOrbit, ang: a, size: 1.15, owner: i + 1, g: 20, home: true });
+    }
+    // neutrals: try to keep them apart
+    let tries = 0;
+    while (planets.length < sp.np && tries < 600) {
+      tries++;
+      const orbit = 0.25 + r() * 0.72, ang = r() * Math.PI * 2, size = 0.55 + r() * 0.8;
+      const px = Math.cos(ang) * orbit, py = Math.sin(ang) * orbit;
+      let ok = true;
+      for (const p of planets) {
+        const qx = Math.cos(p.ang) * p.orbit, qy = Math.sin(p.ang) * p.orbit;
+        if (Math.hypot(px - qx, py - qy) < 0.075 * (size + p.size) + 0.06) { ok = false; break; }
+      }
+      if (!ok) continue;
+      const gar = Math.round((4 + size * 14) * (0.6 + r() * 0.8) * (1 + sp.diff * 0.5));
+      planets.push({ orbit, ang, size, owner: 0, g: gar, home: false });
+    }
+    for (const p of planets) {
+      p.w = sp.moving ? (0.05 + r() * 0.03) / Math.pow(p.orbit, 1.5) * (r() < 0.5 ? 1 : 1) : 0;   // same direction, Kepler-ish
+      p.cap = Math.round(40 + p.size * 60); p.acc = 0; p.flash = 0; p.wob = r() * 6;
+    }
+    aiState = [];
+    for (let i = 0; i < sp.ai; i++) aiState.push({ owner: i + 2, t: 2.5 + i * 0.7 + r(), });
+    layoutPlanets(0);
+    hintT = n === 1 ? 0 : -1;
+  }
+
+  function layoutPlanets(dt) {
+    for (let i = 0; i < planets.length; i++) {
+      const p = planets[i];
+      p.ang += p.w * dt;
+      p.x = CX + Math.cos(p.ang) * p.orbit * R; p.y = CY + Math.sin(p.ang) * p.orbit * R;
+      p.r = (12 + p.size * 16) * Math.max(0.7, R / 330);
+    }
+  }
+
+  // ---------- Units ----------
+  function spawn(owner, from, to, count) {
+    const p = planets[from], q = planets[to];
+    const sp = speed();
+    const dx = q.x - p.x, dy = q.y - p.y, d = Math.hypot(dx, dy) || 1;
+    for (let k = 0; k < count && un < MAXU; k++) {
+      const a = Math.random() * Math.PI * 2, rr = p.r * (0.6 + Math.random() * 0.6);
+      ux[un] = p.x + Math.cos(a) * rr; uy[un] = p.y + Math.sin(a) * rr;
+      const j = 0.35;
+      uvx[un] = (dx / d + (Math.random() - 0.5) * j) * sp * (0.4 + Math.random() * 0.3);
+      uvy[un] = (dy / d + (Math.random() - 0.5) * j) * sp * (0.4 + Math.random() * 0.3);
+      uo[un] = owner; ut[un] = to; udead[un] = 0; un++;
+    }
+  }
+  function speed() { return R * 0.21; }
+
+  function send(owner, from, to, frac) {
+    const p = planets[from];
+    if (p.owner !== owner || from === to) return 0;
+    const n = Math.floor(p.g * frac);
+    if (n < 1) return 0;
+    const room = MAXU - un; const m = Math.min(n, room);
+    p.g -= m; spawn(owner, from, to, m);
+    return m;
+  }
+
+  // spatial grid for collisions
+  const CELL = 9;
+  let gw = 0, gh = 0, ghead = null; const gnext = new Int32Array(MAXU);
+  function collide() {
+    const nw = Math.ceil(W / CELL) + 2, nh = Math.ceil(H / CELL) + 2;
+    if (nw !== gw || nh !== gh || !ghead) { gw = nw; gh = nh; ghead = new Int32Array(gw * gh); }
+    ghead.fill(-1);
+    for (let i = 0; i < un; i++) {
+      let cx = (ux[i] / CELL + 1) | 0, cy = (uy[i] / CELL + 1) | 0;
+      if (cx < 0) cx = 0; else if (cx >= gw) cx = gw - 1; if (cy < 0) cy = 0; else if (cy >= gh) cy = gh - 1;
+      const c = cy * gw + cx; gnext[i] = ghead[c]; ghead[c] = i;
+    }
+    const R2 = 5.5 * 5.5;
+    let kills = 0;
+    for (let i = 0; i < un; i++) {
+      if (udead[i]) continue;
+      const cx = (ux[i] / CELL + 1) | 0, cy = (uy[i] / CELL + 1) | 0, o = uo[i];
+      outer:
+      for (let yy = cy - 1; yy <= cy + 1; yy++) {
+        if (yy < 0 || yy >= gh) continue;
+        for (let xx = cx - 1; xx <= cx + 1; xx++) {
+          if (xx < 0 || xx >= gw) continue;
+          for (let j = ghead[yy * gw + xx]; j !== -1; j = gnext[j]) {
+            if (j === i || udead[j] || uo[j] === o) continue;
+            const dx = ux[j] - ux[i], dy = uy[j] - uy[i];
+            if (dx * dx + dy * dy < R2) { udead[i] = 1; udead[j] = 1; kills++; if (kills < 40) spark(ux[i], uy[i], o, uo[j]); break outer; }
+          }
+        }
+      }
+    }
+    if (kills) Sound.pop();
+  }
+  const sparks = [];
+  function spark(x, y, a, b) { if (sparks.length < 300) sparks.push({ x, y, t: 0, c: a, d: b }); }
+
+  function compact() {
+    let j = 0;
+    for (let i = 0; i < un; i++) {
+      if (udead[i]) continue;
+      if (i !== j) { ux[j] = ux[i]; uy[j] = uy[i]; uvx[j] = uvx[i]; uvy[j] = uvy[i]; uo[j] = uo[i]; ut[j] = ut[i]; udead[j] = 0; }
+      j++;
+    }
+    un = j;
+  }
+
+  function updateUnits(dt) {
+    const sp = speed(), steer = Math.min(1, dt * 3.2), hz = hazard;
+    const hr = hz.r * R;
+    for (let i = 0; i < un; i++) {
+      const q = planets[ut[i]];
+      let dx = q.x - ux[i], dy = q.y - uy[i];
+      const d = Math.hypot(dx, dy) || 1;
+      if (d < q.r * 0.9) { arrive(i, q); continue; }
+      let tx = dx / d * sp, ty = dy / d * sp;
+      // steer around the central star / pulled by black hole
+      const sx = CX - ux[i], sy = CY - uy[i], sd = Math.hypot(sx, sy) || 1;
+      if (hz.kind === 'sun') {
+        if (sd < hr * 2.2) { const push = (hr * 2.2 - sd) / (hr * 2.2) * sp * 2.2; tx -= sx / sd * push; ty -= sy / sd * push; }
+      } else {
+        if (sd < hr * 0.55) { udead[i] = 1; continue; }
+        const pull = Math.min(sp * 2.5, sp * 0.9 * (hr * 4) / sd) * (sd < R * 0.55 ? 1 : 0.25);
+        uvx[i] += sx / sd * pull * dt * 2.2; uvy[i] += sy / sd * pull * dt * 2.2;
+      }
+      uvx[i] += (tx - uvx[i]) * steer; uvy[i] += (ty - uvy[i]) * steer;
+      ux[i] += uvx[i] * dt; uy[i] += uvy[i] * dt;
+    }
+  }
+
+  function arrive(i, q) {
+    udead[i] = 1;
+    const o = uo[i];
+    if (q.owner === o) { q.g += 1; return; }
+    q.g -= 1; q.flash = 0.15;
+    if (q.g < 0) {
+      const prev = q.owner;
+      q.owner = o; q.g = -q.g; q.flash = 0.6;
+      if (selected.has(planets.indexOf(q)) && o !== 1) selected.delete(planets.indexOf(q));
+      flashes.push({ x: q.x, y: q.y, r: q.r, t: 0, c: o });
+      if (o === 1 || prev === 1) Sound.capture(o === 1);
+    }
+  }
+
+  // ---------- AI ----------
+  function aiTick(ai, sp) {
+    const me = ai.owner;
+    const incoming = new Float32Array(planets.length * 5);
+    for (let i = 0; i < un; i++) incoming[ut[i] * 5 + uo[i]] += 1;
+    const mine = [], others = [];
+    planets.forEach((p, i) => (p.owner === me ? mine : others).push(i));
+    if (!mine.length) return;
+    // defend threatened planets
+    for (const i of mine) {
+      const p = planets[i]; let threat = 0;
+      for (let o = 1; o < 5; o++) if (o !== me) threat += incoming[i * 5 + o];
+      const def = p.g + incoming[i * 5 + me];
+      if (threat > def + 2 && sp.diff > 0.15) {
+        let best = -1, bd = 1e9;
+        for (const j of mine) if (j !== i && planets[j].g > 10) { const d = dist(planets[j], p); if (d < bd) { bd = d; best = j; } }
+        if (best >= 0) { send(me, best, i, 0.6); return; }
+      }
+    }
+    // attack / expand
+    let total = 0; for (const i of mine) total += planets[i].g;
+    let bestT = -1, bestS = -1e9;
+    for (const t of others) {
+      const q = planets[t];
+      const myInc = incoming[t * 5 + me];
+      const def = q.g + (q.owner ? q.cap * 0 + 4 : 0) - myInc;
+      let near = 1e9; for (const i of mine) near = Math.min(near, dist(planets[i], q));
+      if (q.owner === 1 && time < (1 - sp.diff) * 45) continue;   // early grace period on easy levels
+      const value = q.size * (q.owner ? 1.6 : 1.2) + (q.owner === 1 ? 0.4 * sp.diff : 0);
+      const score = value / (Math.max(0, def) + 6) / (near / R + 0.35);
+      if (score > bestS && def < total * 0.85) { bestS = score; bestT = t; }
+    }
+    if (bestT < 0) return;
+    const q = planets[bestT];
+    const need = Math.max(0, q.g - incoming[bestT * 5 + me]) * 1.25 + 4 + (q.owner ? q.size * 3 : 0);
+    const srcs = mine.slice().sort((a, b) => dist(planets[a], q) - dist(planets[b], q));
+    let sent = 0;
+    for (const s of srcs) {
+      if (sent >= need) break;
+      const p = planets[s]; if (p.g < 6) continue;
+      const frac = Math.min(0.85, Math.max(0.45, (need - sent) / p.g));
+      sent += send(me, s, bestT, frac);
+    }
+  }
+  function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+
+  // ---------- Update ----------
+  function update(dt) {
+    time += dt;
+    const sp = levelSpec(level);
+    layoutPlanets(dt);
+    for (const p of planets) {
+      if (p.owner) { const m = p.owner === 1 ? 1.05 : 0.8 + 0.25 * sp.diff; if (p.g < p.cap) p.g = Math.min(p.cap, p.g + p.size * m * dt); }
+      p.flash = Math.max(0, p.flash - dt);
+    }
+    updateUnits(dt);
+    collide();
+    compact();
+    if (state === 'play') {
+      for (const ai of aiState) {
+        ai.t -= dt;
+        if (ai.t <= 0) { ai.t = (3.2 - sp.diff * 2.2) * (0.8 + Math.random() * 0.4); aiTick(ai, sp); }
+      }
+      checkEnd();
+    }
+    for (let i = sparks.length - 1; i >= 0; i--) { sparks[i].t += dt; if (sparks[i].t > 0.35) sparks.splice(i, 1); }
+    for (let i = flashes.length - 1; i >= 0; i--) { flashes[i].t += dt; if (flashes[i].t > 0.7) flashes.splice(i, 1); }
+    if (hintT >= 0) hintT += dt;
+    if (state === 'end') endTimer += dt;
+  }
+
+  function alive(o) {
+    for (const p of planets) if (p.owner === o) return true;
+    for (let i = 0; i < un; i++) if (uo[i] === o) return true;
+    return false;
+  }
+  function checkEnd() {
+    if (!alive(1)) return finish(false);
+    for (let o = 2; o < 2 + aiState.length; o++) if (alive(o)) return;
+    finish(true);
+  }
+  function finish(win) {
+    state = 'end'; endTimer = 0; selected.clear(); Platform.gameplayStop(); totalPlayed++;
+    const sp = levelSpec(level), par = 55 + sp.np * 9;
+    const st = win ? (time < par ? 3 : time < par * 1.8 ? 2 : 1) : 0;
+    result = { win, stars: st, time };
+    if (win) {
+      Sound.win(); Platform.happytime();
+      stars[level] = Math.max(stars[level] || 0, st); store.set('stars', stars);
+      if (level >= unlocked && level < NLEVELS) { unlocked = level + 1; store.set('unlocked', unlocked); }
+    } else Sound.lose();
+  }
+
+  function startLevel(n) {
+    level = n; makeLevel(n); state = 'play'; Platform.gameplayStart();
+  }
+  function goLevel(n) {
+    // short ad break between some levels (only on CrazyGames, only after a few games)
+    if (totalPlayed > 0 && totalPlayed % 3 === 0) Platform.midgameAd(() => startLevel(n)); else startLevel(n);
+  }
+
+  // ---------- Input ----------
+  let pointer = { x: 0, y: 0, down: false, drag: false, startPlanet: -1, moved: 0 };
+  function planetAt(x, y, pad = 14) {
+    let best = -1, bd = 1e9;
+    planets.forEach((p, i) => { const d = Math.hypot(p.x - x, p.y - y); if (d < p.r + pad * UI && d < bd) { bd = d; best = i; } });
+    return best;
+  }
+  function pos(e) { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
+
+  cv.addEventListener('pointerdown', (e) => {
+    Sound.ensure();
+    const { x, y } = pos(e);
+    pointer.x = x; pointer.y = y; pointer.down = true; pointer.moved = 0; pointer.drag = false;
+    try { cv.setPointerCapture(e.pointerId); } catch (er) {}
+    if (uiClick(x, y)) { pointer.down = false; return; }
+    if (state !== 'play') return;
+    const pi = planetAt(x, y);
+    pointer.startPlanet = pi; pointer.swipe = false; pointer.fresh = false;
+    if (pi >= 0 && planets[pi].owner === 1) {
+      if (!selected.has(pi)) { selected.add(pi); pointer.fresh = true; Sound.select(); }
+      pointer.drag = true;
+    } else if (pi >= 0 && selected.size) {
+      dispatch(pi);
+    } else {
+      selected.clear(); pointer.drag = true; pointer.swipe = true;   // swipe across own planets to select them
+    }
+  });
+  cv.addEventListener('pointermove', (e) => {
+    const { x, y } = pos(e);
+    if (pointer.down) pointer.moved += Math.hypot(x - pointer.x, y - pointer.y);
+    pointer.x = x; pointer.y = y;
+    if (!pointer.down || !pointer.drag || state !== 'play') return;
+    const pi = planetAt(x, y, 2);
+    if (pi >= 0 && planets[pi].owner === 1 && !selected.has(pi)) { selected.add(pi); Sound.select(); }
+  });
+  cv.addEventListener('pointerup', (e) => {
+    const { x, y } = pos(e);
+    if (!pointer.down) return;
+    pointer.down = false;
+    if (state !== 'play' || !pointer.drag) return;
+    pointer.drag = false;
+    const pi = planetAt(x, y);
+    if (pointer.moved < 12) {          // plain tap on own planet: second tap deselects it
+      if (pi >= 0 && pi === pointer.startPlanet && !pointer.fresh) selected.delete(pi);
+      return;
+    }
+    if (pi < 0 || pointer.swipe) return;
+    if (planets[pi].owner === 1) {
+      if (pi === pointer.startPlanet) return;
+      selected.delete(pi);
+      if (selected.size) dispatch(pi);
+      return;
+    }
+    dispatch(pi);
+  });
+  cv.addEventListener('pointercancel', () => { pointer.down = false; pointer.drag = false; });
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Digit1') pct = 0.25; if (e.code === 'Digit2') pct = 0.5; if (e.code === 'Digit3') pct = 0.75; if (e.code === 'Digit4') pct = 1;
+    if (e.code === 'KeyM') Sound.toggle();
+    if (e.code === 'Escape' || e.code === 'KeyP') { if (state === 'play') state = 'paused'; else if (state === 'paused') state = 'play'; }
+    if (e.code === 'KeyA' && state === 'play') { selected.clear(); planets.forEach((p, i) => p.owner === 1 && selected.add(i)); }
+  });
+
+  function dispatch(target) {
+    let total = 0;
+    for (const s of selected) if (s !== target) total += send(1, s, target, pct);
+    if (total > 0) { Sound.send(); sendsMade++; if (hintT >= 0 && sendsMade >= 2) hintT = -1; }
+    selected.clear();
+  }
+
+  // ---------- UI layout & buttons ----------
+  let buttons = [], noHud = false;
+  function btn(id, x, y, w, h, label, opts = {}) { buttons.push({ id, x, y, w, h, label, ...opts }); }
+  function uiClick(x, y) {
+    for (const b of buttons) {
+      if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h && !b.disabled) { Sound.click(); onButton(b.id, b); return true; }
+    }
+    return false;
+  }
+  function onButton(id, b) {
+    if (id === 'mute') Sound.toggle();
+    else if (id.startsWith('pct')) pct = b.val;
+    else if (id === 'play') goLevel(Math.min(unlocked, NLEVELS));
+    else if (id === 'levels') { state = 'levels'; }
+    else if (id === 'pause') state = 'paused';
+    else if (id === 'resume') state = 'play';
+    else if (id === 'menu') { if (state === 'play' || state === 'paused') Platform.gameplayStop(); state = 'menu'; makeDemo(); }
+    else if (id === 'retry') goLevel(level);
+    else if (id === 'next') goLevel(Math.min(level + 1, NLEVELS));
+    else if (id.startsWith('lv')) goLevel(b.val);
+    else if (id === 'back') { state = 'menu'; }
+  }
+
+  // ---------- Demo background for menu ----------
+  function makeDemo() {
+    level = 6; makeLevel(6); aiState = [{ owner: 1, t: 1 }, { owner: 2, t: 1.5 }, { owner: 3, t: 2 }];
+  }
+
+  // ---------- Render ----------
+  function render() {
+    g.drawImage(bg, 0, 0, W, H);
+    buttons = [];
+    drawWorld();
+    if (noHud) return;
+    if (state === 'play' || state === 'paused' || state === 'end') drawHud();
+    if (state === 'menu') drawMenu();
+    if (state === 'levels') drawLevels();
+    if (state === 'paused') drawPause();
+    if (state === 'end') drawEnd();
+    drawMute();
+  }
+
+  function drawWorld() {
+    if (!planets.length) return;
+    // orbits
+    g.lineWidth = 1; g.strokeStyle = 'rgba(140,170,255,0.07)';
+    const orbits = new Set(planets.map(p => p.orbit.toFixed(3)));
+    for (const o of orbits) { g.beginPath(); g.arc(CX, CY, +o * R, 0, Math.PI * 2); g.stroke(); }
+    // hazard
+    const hr = hazard.r * R;
+    if (hazard.kind === 'sun') {
+      const sg = g.createRadialGradient(CX, CY, 0, CX, CY, hr * 3);
+      sg.addColorStop(0, 'rgba(255,245,200,1)'); sg.addColorStop(0.25, 'rgba(255,200,90,0.9)'); sg.addColorStop(0.45, 'rgba(255,140,40,0.25)'); sg.addColorStop(1, 'rgba(255,120,40,0)');
+      g.fillStyle = sg; g.beginPath(); g.arc(CX, CY, hr * 3, 0, Math.PI * 2); g.fill();
+    } else {
+      const t = performance.now() / 1000;
+      for (let k = 0; k < 3; k++) {
+        g.strokeStyle = `rgba(170,120,255,${0.25 - k * 0.07})`; g.lineWidth = 2;
+        g.beginPath(); g.ellipse(CX, CY, hr * (1.4 + k * 0.6), hr * (0.5 + k * 0.25), t * (0.6 + k * 0.3), 0, Math.PI * 2); g.stroke();
+      }
+      const hg = g.createRadialGradient(CX, CY, hr * 0.3, CX, CY, hr * 1.3);
+      hg.addColorStop(0, '#000'); hg.addColorStop(0.7, '#000'); hg.addColorStop(1, 'rgba(120,60,220,0)');
+      g.fillStyle = hg; g.beginPath(); g.arc(CX, CY, hr * 1.3, 0, Math.PI * 2); g.fill();
+    }
+    // selection lines while dragging
+    if (state === 'play' && pointer.down && pointer.drag && selected.size) {
+      g.strokeStyle = 'rgba(63,208,255,0.55)'; g.lineWidth = 2; g.setLineDash([6, 6]);
+      for (const s of selected) { const p = planets[s]; g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(pointer.x, pointer.y); g.stroke(); }
+      g.setLineDash([]);
+      const tp = planetAt(pointer.x, pointer.y);
+      if (tp >= 0 && !selected.has(tp)) { const q = planets[tp]; g.strokeStyle = 'rgba(255,255,255,0.8)'; g.lineWidth = 2; g.beginPath(); g.arc(q.x, q.y, q.r + 9, 0, Math.PI * 2); g.stroke(); }
+    }
+    // planets
+    const t = performance.now() / 1000;
+    for (let i = 0; i < planets.length; i++) {
+      const p = planets[i], c = RGB[p.owner];
+      const glow = g.createRadialGradient(p.x, p.y, p.r * 0.5, p.x, p.y, p.r * 2.1);
+      glow.addColorStop(0, `rgba(${c[0]},${c[1]},${c[2]},${p.owner ? 0.35 : 0.12})`); glow.addColorStop(1, 'rgba(0,0,0,0)');
+      g.fillStyle = glow; g.beginPath(); g.arc(p.x, p.y, p.r * 2.1, 0, Math.PI * 2); g.fill();
+      const body = g.createRadialGradient(p.x - p.r * 0.35, p.y - p.r * 0.35, p.r * 0.1, p.x, p.y, p.r);
+      body.addColorStop(0, `rgb(${Math.min(255, c[0] + 70)},${Math.min(255, c[1] + 70)},${Math.min(255, c[2] + 70)})`);
+      body.addColorStop(1, `rgb(${c[0] * 0.45 | 0},${c[1] * 0.45 | 0},${c[2] * 0.45 | 0})`);
+      g.fillStyle = body; g.beginPath(); g.arc(p.x, p.y, p.r, 0, Math.PI * 2); g.fill();
+      if (p.flash > 0) { g.fillStyle = `rgba(255,255,255,${Math.min(0.7, p.flash)})`; g.beginPath(); g.arc(p.x, p.y, p.r, 0, Math.PI * 2); g.fill(); }
+      // orbiting garrison dots
+      if (p.owner) {
+        const n = Math.min(24, Math.ceil(p.g / 4));
+        g.fillStyle = COLORS[p.owner];
+        for (let k = 0; k < n; k++) {
+          const a = t * (0.9 + (k % 3) * 0.25) + k * 2.399 + p.wob, rr = p.r * (1.25 + (k % 4) * 0.12);
+          g.fillRect(p.x + Math.cos(a) * rr - 1, p.y + Math.sin(a) * rr * 0.92 - 1, 2, 2);
+        }
+      }
+      if (selected.has(i)) {
+        g.strokeStyle = '#ffffff'; g.lineWidth = 2.5; g.beginPath(); g.arc(p.x, p.y, p.r + 6 + Math.sin(t * 6) * 1.5, 0, Math.PI * 2); g.stroke();
+      }
+      g.fillStyle = '#fff'; g.font = `700 ${Math.round(Math.max(11, p.r * 0.72))}px system-ui,Segoe UI,Arial`; g.textAlign = 'center'; g.textBaseline = 'middle';
+      g.fillText(Math.floor(p.g), p.x, p.y + 1);
+    }
+    // units
+    for (let o = 0; o < 5; o++) {
+      g.fillStyle = COLORS[o];
+      let any = false;
+      for (let i = 0; i < un; i++) if (uo[i] === o) { any = true; g.fillRect(ux[i] - 1.25, uy[i] - 1.25, 2.5, 2.5); }
+      if (!any) continue;
+    }
+    // sparks & capture flashes
+    for (const s of sparks) { const k = s.t / 0.35; g.fillStyle = `rgba(255,255,255,${1 - k})`; g.beginPath(); g.arc(s.x, s.y, 1 + k * 6, 0, Math.PI * 2); g.fill(); }
+    for (const f of flashes) { const k = f.t / 0.7, c = RGB[f.c]; g.strokeStyle = `rgba(${c[0]},${c[1]},${c[2]},${1 - k})`; g.lineWidth = 3; g.beginPath(); g.arc(f.x, f.y, f.r + k * 40, 0, Math.PI * 2); g.stroke(); }
+    // tutorial hint
+    if (state === 'play' && hintT >= 0 && level === 1) drawHint();
+  }
+
+  function drawHint() {
+    const home = planets.findIndex(p => p.owner === 1); if (home < 0) return;
+    let tgt = -1, bd = 1e9; planets.forEach((p, i) => { if (p.owner === 0) { const d = dist(p, planets[home]); if (d < bd) { bd = d; tgt = i; } } });
+    if (tgt < 0) return;
+    const a = planets[home], b = planets[tgt], k = (hintT % 2) / 2, e = k < 0.15 ? 0 : k > 0.75 ? 1 : (k - 0.15) / 0.6;
+    const hx = a.x + (b.x - a.x) * e, hy = a.y + (b.y - a.y) * e;
+    g.strokeStyle = 'rgba(255,255,255,0.35)'; g.setLineDash([5, 7]); g.lineWidth = 2; g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke(); g.setLineDash([]);
+    g.fillStyle = 'rgba(255,255,255,0.9)'; g.beginPath(); g.arc(hx, hy, 9, 0, Math.PI * 2); g.fill();
+    g.strokeStyle = 'rgba(255,255,255,0.5)'; g.lineWidth = 2; g.beginPath(); g.arc(hx, hy, 15 + Math.sin(hintT * 8) * 2, 0, Math.PI * 2); g.stroke();
+    text(sendsMade === 0 ? 'Drag from your blue planet to another planet' : 'Great! Capture every planet to win', W / 2, H - 100 * UI, 17 * UI, 'rgba(255,255,255,0.95)');
+  }
+
+  function text(s, x, y, size, color = '#fff', weight = 700, align = 'center') {
+    g.font = `${weight} ${Math.round(size)}px system-ui,Segoe UI,Arial`; g.textAlign = align; g.textBaseline = 'middle';
+    g.fillStyle = 'rgba(0,0,0,0.45)'; g.fillText(s, x + 1, y + 2); g.fillStyle = color; g.fillText(s, x, y);
+  }
+  function rbox(x, y, w, h, r, fill, stroke) {
+    g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath();
+    if (fill) { g.fillStyle = fill; g.fill(); } if (stroke) { g.strokeStyle = stroke; g.lineWidth = 2; g.stroke(); }
+  }
+  function button(id, x, y, w, h, label, opts = {}) {
+    btn(id, x, y, w, h, label, opts);
+    const on = opts.active;
+    rbox(x, y, w, h, Math.min(14, h / 2), opts.disabled ? 'rgba(255,255,255,0.06)' : on ? 'rgba(63,208,255,0.9)' : (opts.primary ? '#3fd0ff' : 'rgba(255,255,255,0.12)'), on || opts.primary ? null : 'rgba(255,255,255,0.18)');
+    text(label, x + w / 2, y + h / 2 + 1, (opts.fs || 18) * UI, opts.primary || on ? '#05122a' : (opts.disabled ? 'rgba(255,255,255,0.3)' : '#fff'));
+  }
+
+  function drawHud() {
+    // owner strength bar
+    const tot = [0, 0, 0, 0, 0];
+    for (const p of planets) tot[p.owner] += p.g;
+    for (let i = 0; i < un; i++) tot[uo[i]]++;
+    const sum = tot[1] + tot[2] + tot[3] + tot[4] || 1;
+    const bw = Math.min(W - 180 * UI, 420 * UI), bx = (W - bw) / 2, by = 18 * UI, bh = 10 * UI;
+    let x = bx;
+    rbox(bx - 2, by - 2, bw + 4, bh + 4, 6, 'rgba(0,0,0,0.35)');
+    for (let o = 1; o < 5; o++) { if (!tot[o]) continue; const w = bw * tot[o] / sum; g.fillStyle = COLORS[o]; g.fillRect(x, by, w, bh); x += w; }
+    text('Level ' + level, bx + bw / 2, by + bh + 14 * UI, 13 * UI, 'rgba(255,255,255,0.75)', 600);
+    // pause
+    button('pause', 12 * UI, 12 * UI, 40 * UI, 40 * UI, 'II', { fs: 16 });
+    // percent buttons
+    const opts = [0.25, 0.5, 0.75, 1], w = 64 * UI, h = 42 * UI, gap = 8 * UI, tw = opts.length * w + (opts.length - 1) * gap;
+    let px = (W - tw) / 2; const py = H - h - 16 * UI;
+    opts.forEach((v, i) => { button('pct' + i, px, py, w, h, Math.round(v * 100) + '%', { val: v, active: pct === v, fs: 16 }); px += w + gap; });
+  }
+
+  function drawMute() {
+    const x = W - 52 * UI, y = 12 * UI, s = 40 * UI;
+    btn('mute', x, y, s, s, '');
+    rbox(x, y, s, s, 12, 'rgba(255,255,255,0.12)', 'rgba(255,255,255,0.18)');
+    const cx = x + s / 2 - 4 * UI, cy = y + s / 2;
+    g.fillStyle = '#fff'; g.beginPath(); g.moveTo(cx - 8 * UI, cy - 4 * UI); g.lineTo(cx - 3 * UI, cy - 4 * UI); g.lineTo(cx + 3 * UI, cy - 9 * UI); g.lineTo(cx + 3 * UI, cy + 9 * UI); g.lineTo(cx - 3 * UI, cy + 4 * UI); g.lineTo(cx - 8 * UI, cy + 4 * UI); g.closePath(); g.fill();
+    if (Sound.muted) { g.strokeStyle = '#ff5470'; g.lineWidth = 3; g.beginPath(); g.moveTo(cx + 6 * UI, cy - 6 * UI); g.lineTo(cx + 14 * UI, cy + 6 * UI); g.stroke(); }
+    else { g.strokeStyle = '#fff'; g.lineWidth = 2; g.beginPath(); g.arc(cx + 4 * UI, cy, 7 * UI, -0.8, 0.8); g.stroke(); }
+  }
+
+  function overlay(a = 0.55) { g.fillStyle = `rgba(3,5,14,${a})`; g.fillRect(0, 0, W, H); }
+
+  function drawMenu() {
+    overlay(0.45);
+    const t = performance.now() / 1000;
+    text('NOVA', W / 2, H * 0.27, 64 * UI, '#3fd0ff', 900);
+    text('SWARM', W / 2, H * 0.27 + 58 * UI, 64 * UI, '#ffffff', 900);
+    text('Conquer the stars, one swarm at a time', W / 2, H * 0.27 + 108 * UI, 16 * UI, 'rgba(255,255,255,0.75)', 500);
+    const bw = 220 * UI, bh = 58 * UI, bx = (W - bw) / 2, by = H * 0.58;
+    const pulse = 1 + Math.sin(t * 3) * 0.03;
+    g.save(); g.translate(W / 2, by + bh / 2); g.scale(pulse, pulse); g.translate(-W / 2, -(by + bh / 2));
+    button('play', bx, by, bw, bh, unlocked > 1 ? 'PLAY  •  LEVEL ' + Math.min(unlocked, NLEVELS) : 'PLAY', { primary: true, fs: 20 });
+    g.restore();
+    button('levels', bx + 30 * UI, by + bh + 16 * UI, bw - 60 * UI, 44 * UI, 'LEVELS', { fs: 16 });
+    const st = Object.values(stars).reduce((a, b) => a + b, 0);
+    text('★ ' + st + ' / ' + NLEVELS * 3, W / 2, by + bh + 90 * UI, 15 * UI, '#ffd24a', 700);
+  }
+
+  function drawLevels() {
+    overlay(0.7);
+    text('SELECT LEVEL', W / 2, 46 * UI, 28 * UI, '#fff', 900);
+    const cols = W > H ? 8 : 5, s = Math.min(70 * UI, (W - 40) / cols - 10), gap = 10;
+    const tw = cols * s + (cols - 1) * gap, x0 = (W - tw) / 2, y0 = 86 * UI;
+    for (let i = 1; i <= NLEVELS; i++) {
+      const c = (i - 1) % cols, r = Math.floor((i - 1) / cols);
+      const x = x0 + c * (s + gap), y = y0 + r * (s * 0.8 + gap);
+      if (y + s * 0.8 > H - 70 * UI) break;
+      const lock = i > unlocked;
+      button('lv' + i, x, y, s, s * 0.8, lock ? '🔒' : String(i), { val: i, disabled: lock, fs: 18, active: i === unlocked });
+      const st = stars[i] || 0;
+      if (st) text('★'.repeat(st), x + s / 2, y + s * 0.8 - 9 * UI, 10 * UI, '#ffd24a', 700);
+    }
+    button('back', (W - 160 * UI) / 2, H - 62 * UI, 160 * UI, 44 * UI, 'BACK', { fs: 16 });
+  }
+
+  function drawPause() {
+    overlay(0.6);
+    text('PAUSED', W / 2, H * 0.35, 40 * UI, '#fff', 900);
+    const bw = 200 * UI, bh = 50 * UI, bx = (W - bw) / 2;
+    button('resume', bx, H * 0.46, bw, bh, 'RESUME', { primary: true });
+    button('retry', bx, H * 0.46 + bh + 12 * UI, bw, bh, 'RESTART');
+    button('menu', bx, H * 0.46 + 2 * (bh + 12 * UI), bw, bh, 'MENU');
+  }
+
+  function drawEnd() {
+    const k = Math.min(1, endTimer / 0.5);
+    overlay(0.55 * k);
+    if (endTimer < 0.6) return;
+    const r = result;
+    text(r.win ? 'VICTORY' : 'DEFEATED', W / 2, H * 0.3, 46 * UI, r.win ? '#3fd0ff' : '#ff5470', 900);
+    if (r.win) {
+      for (let i = 0; i < 3; i++) text('★', W / 2 + (i - 1) * 46 * UI, H * 0.3 + 62 * UI, 40 * UI, i < r.stars ? '#ffd24a' : 'rgba(255,255,255,0.2)', 900);
+      text('Time ' + Math.floor(r.time / 60) + ':' + String(Math.floor(r.time % 60)).padStart(2, '0'), W / 2, H * 0.3 + 108 * UI, 16 * UI, 'rgba(255,255,255,0.8)', 600);
+    } else text('Your swarm was wiped out. Try another route!', W / 2, H * 0.3 + 56 * UI, 16 * UI, 'rgba(255,255,255,0.8)', 500);
+    const bw = 200 * UI, bh = 52 * UI, bx = (W - bw) / 2, by = H * 0.56;
+    if (r.win && level < NLEVELS) button('next', bx, by, bw, bh, 'NEXT LEVEL', { primary: true });
+    else if (r.win) button('menu', bx, by, bw, bh, 'ALL DONE!', { primary: true });
+    else button('retry', bx, by, bw, bh, 'RETRY', { primary: true });
+    button(r.win ? 'retry' : 'menu', bx + 20 * UI, by + bh + 12 * UI, bw - 40 * UI, 44 * UI, r.win ? 'REPLAY' : 'MENU', { fs: 16 });
+  }
+
+  // ---------- Loop ----------
+  let last = performance.now(), paused = false;
+  document.addEventListener('visibilitychange', () => { paused = document.hidden; last = performance.now(); });
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    if (!paused && !Platform.adPlaying && state !== 'paused' && state !== 'levels') {
+      if (state === 'menu') demoStep(dt); else update(dt);
+    }
+    render();
+    requestAnimationFrame(frame);
+  }
+  function demoStep(dt) {
+    // menu backdrop: AIs (including a stand-in for the player) fight slowly
+    layoutPlanets(dt);
+    for (const p of planets) if (p.owner && p.g < p.cap) p.g = Math.min(p.cap, p.g + p.size * dt);
+    updateUnits(dt); collide(); compact();
+    for (const ai of aiState) { ai.t -= dt; if (ai.t <= 0) { ai.t = 2 + Math.random() * 2; aiTick(ai, { diff: 0.5 }); } }
+    let owners = new Set(planets.map(p => p.owner)); owners.delete(0);
+    if (owners.size <= 1 && un === 0) makeDemo();
+    for (let i = sparks.length - 1; i >= 0; i--) { sparks[i].t += dt; if (sparks[i].t > 0.35) sparks.splice(i, 1); }
+    for (let i = flashes.length - 1; i >= 0; i--) { flashes[i].t += dt; if (flashes[i].t > 0.7) flashes.splice(i, 1); }
+  }
+
+  resize();
+  makeDemo();
+  Platform.loadingStop();
+  requestAnimationFrame(frame);
+
+  // test hooks (harmless)
+  window.__nova = {
+    get state() { return state; }, get result() { return result; }, get level() { return level; }, get units() { return un; }, get planets() { return planets; },
+    battle: () => { planets.forEach((p, i) => { if (!p.owner) return; p.g += 160; let best = -1, bd = 1e9; planets.forEach((q, j) => { if (q.owner && q.owner !== p.owner) { const d = dist(p, q); if (d < bd) { bd = d; best = j; } } }); if (best >= 0) send(p.owner, i, best, 0.9); }); },
+    start: (n) => startLevel(n), autoplay: false, hud: (v) => { noHud = !v; },
+    aiFor1: () => aiTick({ owner: 1 }, { diff: 1 }),
+    flood: (n) => { const a = planets.findIndex(p => p.owner === 1), b = planets.findIndex(p => p.owner === 2); if (a >= 0 && b >= 0) { planets[a].g += n; planets[b].g += n; send(1, a, b, 1); send(2, b, a, 1); } }
+  };
+})();
