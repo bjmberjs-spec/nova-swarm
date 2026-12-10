@@ -101,7 +101,7 @@
   // ---------- Canvas ----------
   const cv = document.getElementById('c'), g = cv.getContext('2d');
   let W = 0, H = 0, DPR = 1, CX = 0, CY = 0, R = 300, UI = 1;
-  let bg = null;
+  let bg = null, bgGal = 0;
   function resize() {
     DPR = Math.min(2, window.devicePixelRatio || 1);
     W = window.innerWidth; H = window.innerHeight;
@@ -123,7 +123,7 @@
     for (let i = 0; i < 3; i++) {
       const x = rnd() * W, y = rnd() * H, r = (0.3 + rnd() * 0.4) * Math.max(W, H);
       const ng = b.createRadialGradient(x, y, 0, x, y, r);
-      const hue = [220, 280, 190][i];
+      const hue = GAL[bgGal || 0].hues[i];
       ng.addColorStop(0, `hsla(${hue},70%,40%,0.10)`); ng.addColorStop(1, 'rgba(0,0,0,0)');
       b.fillStyle = ng; b.fillRect(0, 0, W, H);
     }
@@ -162,17 +162,28 @@
   const upCost = (u) => Math.round(u.base * Math.pow(1.55, upLv(u.id)) / 5) * 5;
   const upAny = () => UPG.some(u => upLv(u.id) < u.max && meta.dust >= upCost(u));
   let aiState = [], endTimer = 0, result = null, totalPlayed = 0, flashes = [], hintT = 0, sendsMade = 0;
-  const NLEVELS = 40;
+  const NLEVELS = 101;
+  const GAL = [
+    { name: 'Milky Lane', from: 1, to: 15, hues: [220, 280, 190], rule: '' },
+    { name: 'Ruby Nebula', from: 16, to: 30, hues: [340, 10, 300], rule: 'Pink nebula ring slows every ship' },
+    { name: 'Comet Belt', from: 31, to: 48, hues: [190, 160, 210], rule: 'Comets fly through: they pop ships on the way' },
+    { name: 'Twin Suns', from: 49, to: 66, hues: [40, 20, 60], rule: 'Planets orbit much faster' },
+    { name: 'Dark Void', from: 67, to: 84, hues: [270, 250, 290], rule: 'A black hole in every system' },
+    { name: 'Crystal Core', from: 85, to: 101, hues: [170, 200, 140], rule: 'Crystal planets: well guarded, but grow fast' }
+  ];
+  const galOf = (n) => Math.max(0, GAL.findIndex(q => n >= q.from && n <= q.to));
+  let galView = 0, comet = null, cometT = 8;
 
   function rng(seed) { let s = seed >>> 0 || 1; return () => { s ^= s << 13; s >>>= 0; s ^= s >> 17; s ^= s << 5; s >>>= 0; return s / 4294967296; }; }
 
   function levelSpec(n) {
-    const ai = n <= 5 ? 1 : n <= 16 ? 2 : 3;
-    const np = Math.min(18, 7 + Math.floor(n * 0.45) + (ai - 1));
+    const ai = n <= 5 ? 1 : n <= 16 ? 2 : 3, gal = galOf(n);
+    const np = Math.min(20, 7 + Math.floor(Math.min(n, 40) * 0.45) + (ai - 1) + Math.floor(Math.max(0, n - 40) / 30));
     const moving = n >= 3;
-    const hole = n >= 8 && n % 4 === 0;
+    const hole = (n >= 8 && n % 4 === 0) || gal === 4;
     const diff = Math.min(1, (n - 1) / 30);           // 0 .. 1
-    return { ai, np, moving, hole, diff, seed: 1000 + n * 7919 };
+    const boost = n > 31 ? (n - 31) / 70 : 0;          // AIs grow stronger after level 31
+    return { ai, np, moving, hole, diff, boost, gal, boss: n % 10 === 0, seed: 1000 + n * 7919 };
   }
 
   function makeLevel(n) {
@@ -205,6 +216,11 @@
       p.w = sp.moving ? (0.05 + r() * 0.03) / Math.pow(p.orbit, 1.5) * (r() < 0.5 ? 1 : 1) : 0;   // same direction, Kepler-ish
       p.cap = Math.round(40 + p.size * 60); p.acc = 0; p.flash = 0; p.wob = r() * 6;
     }
+    if (sp.gal === 3) for (const p of planets) p.w *= 1.6;
+    if (sp.gal === 5) for (const p of planets) if (!p.owner) { p.g = Math.round(p.g * 1.5); p.size = Math.min(1.6, p.size + 0.2); p.crystal = true; }
+    if (sp.boss) for (const p of planets) if (p.home && p.owner >= 2 && (n === NLEVELS || p.owner === 2)) { p.queen = true; p.size = 1.9; p.g = 60 + n; p.cap = Math.round(p.cap * 2.2); }
+    if (sp.boost) for (const p of planets) if (p.home && p.owner >= 2) p.g += Math.round(20 * sp.boost);
+    comet = null; cometT = 8; if (bgGal !== sp.gal) { bgGal = sp.gal; buildBg(); }
     aiState = [];
     for (let i = 0; i < sp.ai; i++) aiState.push({ owner: i + 2, t: 2.5 + i * 0.7 + r(), });
     layoutPlanets(0);
@@ -291,8 +307,14 @@
     un = j;
   }
 
+  function stepComet(dt) {
+    if (!comet) { cometT -= dt; if (cometT <= 0) { cometT = 10 + Math.random() * 5; const a = Math.random() * Math.PI * 2, d = Math.max(W, H) * 0.7; comet = { x: CX + Math.cos(a) * d, y: CY + Math.sin(a) * d, vx: -Math.cos(a + 0.3) * R * 0.55, vy: -Math.sin(a + 0.3) * R * 0.55, life: 7 }; } return; }
+    comet.x += comet.vx * dt; comet.y += comet.vy * dt; comet.life -= dt; if (comet.life <= 0) { comet = null; return; }
+    const rr = 20 * UI;
+    for (let i = 0; i < un; i++) if (!udead[i] && Math.abs(ux[i] - comet.x) < rr && Math.abs(uy[i] - comet.y) < rr) { udead[i] = 1; spark(ux[i], uy[i], uo[i], 0); }
+  }
   function updateUnits(dt) {
-    const sp = speed(), steer = Math.min(1, dt * 3.2), hz = hazard;
+    const sp = speed(), steer = Math.min(1, dt * 3.2), hz = hazard, nebula = levelSpec(level).gal === 1;
     const hr = hz.r * R;
     for (let i = 0; i < un; i++) {
       const q = planets[ut[i]];
@@ -300,6 +322,7 @@
       const d = Math.hypot(dx, dy) || 1;
       if (d < q.r * 0.9) { arrive(i, q); continue; }
       let tx = dx / d * sp, ty = dy / d * sp;
+      if (nebula) { const od = Math.hypot(ux[i] - CX, uy[i] - CY) / R; if (od > 0.38 && od < 0.58) { tx *= 0.55; ty *= 0.55; } }
       // steer around the central star / pulled by black hole
       const sx = CX - ux[i], sy = CY - uy[i], sd = Math.hypot(sx, sy) || 1;
       if (hz.kind === 'sun') {
@@ -381,10 +404,11 @@
     const sp = levelSpec(level);
     layoutPlanets(dt);
     for (const p of planets) {
-      if (p.owner) { const m = p.owner === 1 ? 1.05 * (1 + 0.06 * upLv('grow')) : 0.8 + 0.25 * sp.diff, cap = p.owner === 1 ? p.cap * (1 + 0.1 * upLv('big')) : p.cap; if (p.g < cap) p.g = Math.min(cap, p.g + p.size * m * dt); }
+      if (p.owner) { const m = p.owner === 1 ? 1.05 * (1 + 0.06 * upLv('grow')) : (0.8 + 0.25 * sp.diff) * (1 + 0.5 * (sp.boost || 0)) * (p.queen ? 1.4 : 1), cap = p.owner === 1 ? p.cap * (1 + 0.1 * upLv('big')) : p.cap; if (p.g < cap) p.g = Math.min(cap, p.g + p.size * m * dt); }
       p.flash = Math.max(0, p.flash - dt);
     }
     updateUnits(dt);
+    if (sp.gal === 2) stepComet(dt);
     collide();
     compact();
     if (state === 'play') {
@@ -513,7 +537,9 @@
     if (id === 'mute') Sound.toggle();
     else if (id.startsWith('pct')) pct = b.val;
     else if (id === 'play') goLevel(Math.min(unlocked, NLEVELS));
-    else if (id === 'levels') { state = 'levels'; }
+    else if (id === 'levels') { state = 'levels'; galView = galOf(Math.min(unlocked, NLEVELS)); }
+    else if (id === 'gprev') galView = Math.max(0, galView - 1);
+    else if (id === 'gnext') galView = Math.min(GAL.length - 1, galView + 1);
     else if (id === 'pause') state = 'paused';
     else if (id === 'resume') state = 'play';
     else if (id === 'menu') { if (state === 'play' || state === 'paused') Platform.gameplayStop(); state = 'menu'; makeDemo(); }
@@ -580,6 +606,9 @@
       hg.addColorStop(0, '#000'); hg.addColorStop(0.7, '#000'); hg.addColorStop(1, 'rgba(120,60,220,0)');
       g.fillStyle = hg; g.beginPath(); g.arc(CX, CY, hr * 1.3, 0, Math.PI * 2); g.fill();
     }
+    const gsp = levelSpec(level || 1);
+    if (gsp.gal === 1) { g.strokeStyle = 'rgba(255,110,170,0.10)'; g.lineWidth = R * 0.2; g.beginPath(); g.arc(CX, CY, R * 0.48, 0, Math.PI * 2); g.stroke(); }
+    if (comet) { const tl = g.createLinearGradient(comet.x, comet.y, comet.x - comet.vx * 0.5, comet.y - comet.vy * 0.5); tl.addColorStop(0, 'rgba(200,240,255,0.9)'); tl.addColorStop(1, 'rgba(200,240,255,0)'); g.strokeStyle = tl; g.lineWidth = 10 * UI; g.lineCap = 'round'; g.beginPath(); g.moveTo(comet.x, comet.y); g.lineTo(comet.x - comet.vx * 0.5, comet.y - comet.vy * 0.5); g.stroke(); g.lineCap = 'butt'; g.fillStyle = '#eaf8ff'; g.beginPath(); g.arc(comet.x, comet.y, 9 * UI, 0, Math.PI * 2); g.fill(); }
     // selection lines while dragging
     if (state === 'play' && pointer.down && pointer.drag && selected.size) {
       g.strokeStyle = 'rgba(63,208,255,0.55)'; g.lineWidth = 2; g.setLineDash([6, 6]);
@@ -614,6 +643,8 @@
       }
       g.fillStyle = '#fff'; g.font = `700 ${Math.round(Math.max(11, p.r * 0.72))}px system-ui,Segoe UI,Arial`; g.textAlign = 'center'; g.textBaseline = 'middle';
       g.fillText(Math.floor(p.g), p.x, p.y + 1);
+      if (p.queen) { const cy = p.y - p.r - 6, cw = p.r * 0.8; g.fillStyle = '#ffd24a'; g.beginPath(); g.moveTo(p.x - cw, cy); g.lineTo(p.x - cw, cy - cw * 0.7); g.lineTo(p.x - cw * 0.5, cy - cw * 0.35); g.lineTo(p.x, cy - cw * 0.9); g.lineTo(p.x + cw * 0.5, cy - cw * 0.35); g.lineTo(p.x + cw, cy - cw * 0.7); g.lineTo(p.x + cw, cy); g.closePath(); g.fill(); }
+      if (p.crystal && !p.owner) { g.strokeStyle = 'rgba(150,255,230,0.7)'; g.lineWidth = 2; g.beginPath(); for (let k = 0; k < 6; k++) { const a = k * Math.PI / 3 + t * 0.3; g.lineTo(p.x + Math.cos(a) * (p.r + 5), p.y + Math.sin(a) * (p.r + 5)); } g.closePath(); g.stroke(); }
     }
     // units
     for (let o = 0; o < 5; o++) {
@@ -666,7 +697,8 @@
     let x = bx;
     rbox(bx - 2, by - 2, bw + 4, bh + 4, 6, 'rgba(0,0,0,0.35)');
     for (let o = 1; o < 5; o++) { if (!tot[o]) continue; const w = bw * tot[o] / sum; g.fillStyle = COLORS[o]; g.fillRect(x, by, w, bh); x += w; }
-    text('Level ' + level, bx + bw / 2, by + bh + 14 * UI, 13 * UI, 'rgba(255,255,255,0.75)', 600);
+    text('Level ' + level + '  •  ' + GAL[galOf(level)].name + (level % 10 === 0 ? '  •  👑 Hive Queen' : ''), bx + bw / 2, by + bh + 14 * UI, 13 * UI, 'rgba(255,255,255,0.75)', 600);
+    if (time < 4 && state === 'play') { const G0 = GAL[galOf(level)]; if (level === G0.from && G0.rule) text(G0.rule, W / 2, H * 0.2, 17 * UI, '#ffe07a', 800); else if (level % 10 === 0) text('Boss level: the crowned Hive Queen grows fast!', W / 2, H * 0.2, 17 * UI, '#ffe07a', 800); }
     // pause
     button('pause', 12 * UI, 12 * UI, 40 * UI, 40 * UI, 'II', { fs: 16 });
     // percent buttons
@@ -747,15 +779,21 @@
 
   function drawLevels() {
     overlay(0.7);
-    text('SELECT LEVEL', W / 2, 46 * UI, 28 * UI, '#fff', 900);
-    const cols = W > H ? 8 : 5, s = Math.min(70 * UI, (W - 40) / cols - 10), gap = 10;
-    const tw = cols * s + (cols - 1) * gap, x0 = (W - tw) / 2, y0 = 86 * UI;
-    for (let i = 1; i <= NLEVELS; i++) {
-      const c = (i - 1) % cols, r = Math.floor((i - 1) / cols);
-      const x = x0 + c * (s + gap), y = y0 + r * (s * 0.8 + gap);
-      if (y + s * 0.8 > H - 70 * UI) break;
-      const lock = i > unlocked;
-      button('lv' + i, x, y, s, s * 0.8, lock ? '🔒' : String(i), { val: i, disabled: lock, fs: 18, active: i === unlocked });
+    const G0 = GAL[galView];
+    text('SELECT LEVEL', W / 2, 40 * UI, 26 * UI, '#fff', 900);
+    const aw = 50 * UI, ay = 64 * UI;
+    button('gprev', W / 2 - 170 * UI, ay, aw, 40 * UI, '◀', { fs: 18, disabled: galView === 0 });
+    button('gnext', W / 2 + 120 * UI, ay, aw, 40 * UI, '▶', { fs: 18, disabled: galView === GAL.length - 1 });
+    text((galView + 1) + '. ' + G0.name, W / 2, ay + 14 * UI, 19 * UI, `hsl(${G0.hues[0]},80%,72%)`, 800);
+    if (G0.rule) text(G0.rule, W / 2, ay + 34 * UI, 12 * UI, 'rgba(255,255,255,0.65)', 600);
+    const n = G0.to - G0.from + 1, cols = W > H ? 9 : 5, rows = Math.ceil(n / cols), gap = 10;
+    const top = ay + 54 * UI, bottom = H - 72 * UI;
+    const s = Math.min(72 * UI, (W - 30) / cols - gap, ((bottom - top) / rows - gap) / 0.8);
+    const tw = cols * s + (cols - 1) * gap, x0 = (W - tw) / 2;
+    for (let k = 0; k < n; k++) {
+      const i = G0.from + k, c = k % cols, r = Math.floor(k / cols), x = x0 + c * (s + gap), y = top + r * (s * 0.8 + gap);
+      const lock = i > unlocked, boss = i % 10 === 0;
+      button('lv' + i, x, y, s, s * 0.8, lock ? '🔒' : (boss ? '👑' : '') + i, { val: i, disabled: lock, fs: 17, active: i === unlocked });
       const st = stars[i] || 0;
       if (st) text('★'.repeat(st), x + s / 2, y + s * 0.8 - 9 * UI, 10 * UI, '#ffd24a', 700);
     }
