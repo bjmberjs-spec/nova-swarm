@@ -74,6 +74,21 @@
     apply() { if (this.master) this.master.gain.value = (this.muted || this.adMuted || Platform.sdkMute) ? 0 : 0.45; },
     setAdMute(m) { this.adMuted = m; this.apply(); },
     toggle() { this.muted = !this.muted; store.set('muted', this.muted); this.apply(); },
+    cycle() { if (!this.muted && this.musicOn) { this.musicOn = false; note('Music off'); } else if (!this.muted) { this.toggle(); note('Sound off'); } else { this.toggle(); this.musicOn = true; note('Sound + music on'); } store.set('music', this.musicOn); },
+    musicOn: store.get('music', true), mNext: 0, mStep: 0,
+    pad(f, t0, d, type, v) { const o = this.ctx.createOscillator(), gn = this.ctx.createGain(); o.type = type; o.frequency.value = f; gn.gain.setValueAtTime(0.0001, t0); gn.gain.exponentialRampToValueAtTime(v, t0 + d * 0.3); gn.gain.exponentialRampToValueAtTime(0.0001, t0 + d); o.connect(gn); gn.connect(this.master); o.start(t0); o.stop(t0 + d + 0.02); },
+    music(mode) { // dreamy space arpeggio with soft pads
+      if (!this.ctx || !this.musicOn || !mode || this.ctx.state !== 'running') { this.mNext = 0; return; }
+      const now = this.ctx.currentTime, spb = mode === 'play' ? 0.2 : 0.28;
+      if (this.mNext < now) this.mNext = now + 0.05;
+      const CH = [[220, 277, 330, 440], [196, 247, 294, 392], [175, 220, 262, 349], [196, 247, 330, 392]];
+      while (this.mNext < now + 0.3) {
+        const st = this.mStep % 32, bar = Math.floor(this.mStep / 8) % 4, ch = CH[bar];
+        this.pad(ch[[0, 1, 2, 3, 2, 1, 3, 2][st % 8]] * 2, this.mNext, spb * 1.6, 'sine', 0.035);
+        if (st % 8 === 0) { this.pad(ch[0] / 2, this.mNext, spb * 8, 'triangle', 0.06); this.pad(ch[2], this.mNext, spb * 8, 'sine', 0.025); }
+        this.mNext += spb; this.mStep++;
+      }
+    },
     tone(f, d, type = 'sine', v = 0.25, slide = 0, delay = 0) {
       if (!this.ctx) return;
       const t = this.ctx.currentTime + delay, o = this.ctx.createOscillator(), g = this.ctx.createGain();
@@ -576,7 +591,7 @@
     return false;
   }
   function onButton(id, b) {
-    if (id === 'mute') Sound.toggle();
+    if (id === 'mute') Sound.cycle();
     else if (id.startsWith('pct')) pct = b.val;
     else if (id === 'play') goLevel(Math.min(unlocked, NLEVELS));
     else if (id === 'levels') { state = 'levels'; galView = galOf(Math.min(unlocked, NLEVELS)); }
@@ -963,6 +978,7 @@
       if (state === 'menu' || state === 'upgrades' || state === 'species') demoStep(dt); else update(dt);
     }
     render();
+    Sound.music(Platform.adPlaying ? null : state === 'play' ? 'play' : state === 'paused' || state === 'end' ? null : 'menu');
     requestAnimationFrame(frame);
   }
   function demoStep(dt) {
