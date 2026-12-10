@@ -49,6 +49,7 @@
       reinforce:  { on: true, cooldownSec: 240, dailyLimit: 10 },   // +25 ships on every planet when you are losing (once per level)
       free_dust:  { on: true, cooldownSec: 300, dailyLimit: 12 },   // upgrades screen: +30 stardust
       daily_x2:   { on: true, dailyLimit: 1 },                      // double the daily gift
+      try_swarm:  { on: true, cooldownSec: 180, dailyLimit: 10 },   // play one level with a locked swarm
       between_levels: { on: true }                                  // interstitial only on NEXT / RETRY
     }
   });
@@ -148,6 +149,7 @@
   // ---------- Stardust + permanent upgrades ----------
   const meta = Object.assign({ dust: 0, up: {}, daily: { day: '', claimed: false, doubled: false } }, store.get('meta', {}));
   const saveMeta = () => store.set('meta', meta);
+  if (!meta.sp) meta.sp = { nova: 1 }; if (!meta.sel) meta.sel = 'nova';
   const todayStr = () => new Date().toISOString().slice(0, 10);
   if (meta.daily.day !== todayStr()) meta.daily = { day: todayStr(), claimed: false, doubled: false };
   const DAILY_DUST = 40;
@@ -158,6 +160,39 @@
     { id: 'shell', name: 'Shell Armor',   d: 'Your planets block {v} of attackers', v: (l) => 4 * l + '%', max: 5, base: 45 },
     { id: 'big',   name: 'Big Nests',     d: 'Your planets hold {v} more ships', v: (l) => '+' + 10 * l + '%', max: 5, base: 30 }
   ];
+  // ---------- 20 hive species (player colour + emblem + small perk) ----------
+  // perk: grow / eng / home / shell / big  (same as upgrades, stacked on top)
+  const SPECIES = [
+    { id: 'nova',   name: 'Nova Bees',     col: '#3fd0ff', em: 'bee',    perk: 'grow',  pv: 3,  price: 0 },
+    { id: 'mint',   name: 'Mint Moths',    col: '#5ff0b0', em: 'leaf',   perk: 'home',  pv: 4,  price: 60 },
+    { id: 'sky',    name: 'Sky Sparks',    col: '#8ab8ff', em: 'spark',  perk: 'eng',   pv: 4,  price: 90 },
+    { id: 'frost',  name: 'Frost Fireflies', col: '#c8f4ff', em: 'flake', perk: 'shell', pv: 3, price: 120 },
+    { id: 'lime',   name: 'Lime Locusts',  col: '#b4f04a', em: 'leaf',   perk: 'grow',  pv: 6,  price: 160 },
+    { id: 'teal',   name: 'Teal Tadpoles', col: '#2ac8b4', em: 'drop',   perk: 'big',   pv: 8,  price: 200 },
+    { id: 'aqua',   name: 'Aqua Ants',     col: '#4ae0e0', em: 'dot3',   perk: 'home',  pv: 8,  price: 250 },
+    { id: 'azure',  name: 'Azure Wasps',   col: '#4a8cff', em: 'bolt',   perk: 'eng',   pv: 8,  price: 320 },
+    { id: 'pearl',  name: 'Pearl Puffs',   col: '#eef4ff', em: 'moon',   perk: 'shell', pv: 5,  price: 400 },
+    { id: 'jade',   name: 'Jade Gliders',  col: '#3ad070', em: 'wing',   perk: 'grow',  pv: 9,  price: 500 },
+    { id: 'ocean',  name: 'Ocean Orbs',    col: '#2a9aff', em: 'ring',   perk: 'big',   pv: 14, price: 620 },
+    { id: 'spring', name: 'Spring Sprites', col: '#9aff8a', em: 'star',  perk: 'home',  pv: 12, price: 760 },
+    { id: 'glacier',name: 'Glacier Gnats', col: '#a8e8ff', em: 'flake',  perk: 'shell', pv: 7,  price: 920 },
+    { id: 'lagoon', name: 'Lagoon Larks',  col: '#40e8c8', em: 'wing',   perk: 'eng',   pv: 12, price: 1100 },
+    { id: 'neon',   name: 'Neon Nibblers', col: '#6aff6a', em: 'spark',  perk: 'grow',  pv: 12, price: 1350 },
+    { id: 'cloud',  name: 'Cloud Crickets', col: '#dce8ff', em: 'cloud', perk: 'big',   pv: 20, price: 1600 },
+    // star club: unlocked by total stars
+    { id: 'comet',  name: 'Comet Kids',    col: '#7ad8ff', em: 'comet',  perk: 'eng',   pv: 15, stars: 60 },
+    { id: 'aurora', name: 'Aurora Swarm',  col: '#5affd0', em: 'star',   perk: 'grow',  pv: 15, stars: 120 },
+    { id: 'galaxy', name: 'Galaxy Guard',  col: '#9ac8ff', em: 'ring',   perk: 'shell', pv: 10, stars: 200 },
+    { id: 'royal',  name: 'Royal Hive',    col: '#b0f0ff', em: 'crown',  perk: 'home',  pv: 20, stars: 280 }
+  ];
+  const SP_MAX = 5, spLv = (id) => (meta.sp && meta.sp[id]) || 0, spById = (id) => SPECIES.find(q => q.id === id) || SPECIES[0];
+  const spPerkTxt = { grow: (v) => '+' + v + '% ship growth', eng: (v) => '+' + v + '% ship speed', home: (v) => '+' + v + ' ships at start', shell: (v) => v + '% attackers blocked', big: (v) => '+' + v + '% planet room' };
+  const spVal = (q, lv) => Math.round(q.pv * (1 + 0.25 * (Math.max(1, lv) - 1)));
+  const spCost = (q, lv) => Math.round((40 + (q.price || q.stars * 6) * 0.5) * Math.pow(1.8, lv - 1) / 5) * 5;
+  let trySp = null, activeSp = 'nova';
+  const starTotal = () => Object.values(stars).reduce((a, b) => a + b, 0);
+  function spBonus(kind) { const q = spById(activeSp); return q.perk === kind ? spVal(q, Math.max(1, spLv(q.id))) : 0; }
+  function applySpecies() { const q = spById(activeSp); COLORS[1] = q.col; const n = parseInt(q.col.slice(1), 16); RGB[1] = [n >> 16, (n >> 8) & 255, n & 255]; }
   const upLv = (id) => meta.up[id] || 0;
   const upCost = (u) => Math.round(u.base * Math.pow(1.55, upLv(u.id)) / 5) * 5;
   const upAny = () => UPG.some(u => upLv(u.id) < u.max && meta.dust >= upCost(u));
@@ -239,7 +274,7 @@
   // ---------- Units ----------
   function spawn(owner, from, to, count) {
     const p = planets[from], q = planets[to];
-    const sp = speed() * (owner === 1 ? 1 + 0.05 * upLv('eng') : 1);
+    const sp = speed() * (owner === 1 ? 1 + 0.05 * upLv('eng') + spBonus('eng') / 100 : 1);
     const dx = q.x - p.x, dy = q.y - p.y, d = Math.hypot(dx, dy) || 1;
     for (let k = 0; k < count && un < MAXU; k++) {
       const a = Math.random() * Math.PI * 2, rr = p.r * (0.6 + Math.random() * 0.6);
@@ -341,7 +376,7 @@
     udead[i] = 1;
     const o = uo[i];
     if (q.owner === o) { q.g += 1; return; }
-    if (q.owner === 1 && Math.random() < 0.04 * upLv('shell')) { q.flash = 0.1; return; }
+    if (q.owner === 1 && Math.random() < 0.04 * upLv('shell') + spBonus('shell') / 100) { q.flash = 0.1; return; }
     q.g -= 1; q.flash = 0.15;
     if (q.g < 0) {
       const prev = q.owner;
@@ -404,7 +439,7 @@
     const sp = levelSpec(level);
     layoutPlanets(dt);
     for (const p of planets) {
-      if (p.owner) { const m = p.owner === 1 ? 1.05 * (1 + 0.06 * upLv('grow')) : (0.8 + 0.25 * sp.diff) * (1 + 0.5 * (sp.boost || 0)) * (p.queen ? 1.4 : 1), cap = p.owner === 1 ? p.cap * (1 + 0.1 * upLv('big')) : p.cap; if (p.g < cap) p.g = Math.min(cap, p.g + p.size * m * dt); }
+      if (p.owner) { const m = p.owner === 1 ? 1.05 * (1 + 0.06 * upLv('grow') + spBonus('grow') / 100) : (0.8 + 0.25 * sp.diff) * (1 + 0.5 * (sp.boost || 0)) * (p.queen ? 1.4 : 1), cap = p.owner === 1 ? p.cap * (1 + 0.1 * upLv('big') + spBonus('big') / 100) : p.cap; if (p.g < cap) p.g = Math.min(cap, p.g + p.size * m * dt); }
       p.flash = Math.max(0, p.flash - dt);
     }
     updateUnits(dt);
@@ -438,6 +473,7 @@
     state = 'end'; endTimer = 0; selected.clear(); Platform.gameplayStop(); totalPlayed++;
     const sp = levelSpec(level), par = 55 + sp.np * 9;
     const st = win ? (time < par ? 3 : time < par * 1.8 ? 2 : 1) : 0;
+    trySp = null;
     result = { win, stars: st, time, dust: win ? 10 + level * 2 + st * 5 : 3, doubled: false };
     meta.dust += result.dust; saveMeta();
     if (win) {
@@ -449,8 +485,9 @@
 
   let headStart = false, reinforced = false;
   function startLevel(n) {
+    activeSp = trySp || meta.sel; applySpecies();
     level = n; makeLevel(n); state = 'play'; Platform.gameplayStart(); headStart = false; reinforced = false;
-    const home = planets.find(p => p.owner === 1 && p.home); if (home) home.g += 5 * upLv('home');
+    const home = planets.find(p => p.owner === 1 && p.home); if (home) home.g += 5 * upLv('home') + spBonus('home');
   }
   function goLevel(n) { Ads.interstitial('between_levels').then(() => startLevel(n)); }
 
@@ -548,6 +585,11 @@
     else if (id.startsWith('lv')) goLevel(b.val);
     else if (id === 'back') { state = 'menu'; }
     else if (id === 'upgrades') { state = 'upgrades'; }
+    else if (id === 'species') { state = 'species'; spSel = meta.sel; }
+    else if (id.startsWith('spc_')) { spSel = id.slice(4); }
+    else if (id === 'spsel') { if (spLv(spSel)) { meta.sel = spSel; saveMeta(); note(spById(spSel).name + ' ready!'); } }
+    else if (id === 'spbuy') { const q = spById(spSel); if (spLv(q.id)) return; if (q.stars) { if (starTotal() < q.stars) return; } else { if (meta.dust < q.price) { note('Need more stardust!'); return; } meta.dust -= q.price; } meta.sp[q.id] = 1; meta.sel = q.id; saveMeta(); Platform.happytime(); note(q.name + ' joined your hive!'); }
+    else if (id === 'spup') { const q = spById(spSel), lv = spLv(q.id); if (!lv || lv >= SP_MAX) return; const c = spCost(q, lv); if (meta.dust < c) { note('Need more stardust!'); return; } meta.dust -= c; meta.sp[q.id] = lv + 1; saveMeta(); note(q.name + ' ★' + (lv + 1)); }
     else if (id.startsWith('up_')) { const u = UPG.find(q => q.id === id.slice(3)); if (u && upLv(u.id) < u.max) { const c = upCost(u); if (meta.dust < c) { note('Need more stardust: win levels!'); return; } meta.dust -= c; meta.up[u.id] = upLv(u.id) + 1; saveMeta(); Sound.capture && Sound.capture(true); } }
     else if (id === 'daily') { if (!meta.daily.claimed) { meta.daily.claimed = true; meta.dust += DAILY_DUST; saveMeta(); note('+' + DAILY_DUST + ' stardust! Come back tomorrow'); } }
     else if (b && b.placement) {
@@ -557,6 +599,7 @@
         else if (P === 'free_dust') { meta.dust += 30; saveMeta(); note('+30 stardust!'); }
         else if (P === 'dust_x2' && result && !result.doubled) { result.doubled = true; meta.dust += result.dust; saveMeta(); }
         else if (P === 'head_start') { headStart = true; const home = planets.find(p => p.owner === 1); if (home) { home.g += 30; home.flash = 0.6; } note('+30 ships!'); }
+        else if (P === 'try_swarm') { trySp = spSel; startLevel(Math.min(unlocked, NLEVELS)); note('Trying ' + spById(spSel).name + '!'); }
         else if (P === 'reinforce') { reinforced = true; for (const p of planets) if (p.owner === 1) { p.g += 25; p.flash = 0.6; } note('Reinforcements arrived!'); }
       });
     }
@@ -564,6 +607,7 @@
 
   // ---------- Demo background for menu ----------
   function makeDemo() {
+    activeSp = meta.sel; applySpecies();
     level = 6; makeLevel(6); aiState = [{ owner: 1, t: 1 }, { owner: 2, t: 1.5 }, { owner: 3, t: 2 }];
   }
 
@@ -580,6 +624,7 @@
     if (state === 'paused') drawPause();
     if (state === 'end') drawEnd();
     if (state === 'upgrades') drawUpgrades();
+    if (state === 'species') drawSpecies();
     drawMute();
     drawMsg();
   }
@@ -643,6 +688,7 @@
       }
       g.fillStyle = '#fff'; g.font = `700 ${Math.round(Math.max(11, p.r * 0.72))}px system-ui,Segoe UI,Arial`; g.textAlign = 'center'; g.textBaseline = 'middle';
       g.fillText(Math.floor(p.g), p.x, p.y + 1);
+      if (p.owner === 1 && p.r > 14) drawEmblem(spById(activeSp).em, p.x, p.y - p.r * 0.62, p.r * 0.26, 'rgba(255,255,255,0.85)');
       if (p.queen) { const cy = p.y - p.r - 6, cw = p.r * 0.8; g.fillStyle = '#ffd24a'; g.beginPath(); g.moveTo(p.x - cw, cy); g.lineTo(p.x - cw, cy - cw * 0.7); g.lineTo(p.x - cw * 0.5, cy - cw * 0.35); g.lineTo(p.x, cy - cw * 0.9); g.lineTo(p.x + cw * 0.5, cy - cw * 0.35); g.lineTo(p.x + cw, cy - cw * 0.7); g.lineTo(p.x + cw, cy); g.closePath(); g.fill(); }
       if (p.crystal && !p.owner) { g.strokeStyle = 'rgba(150,255,230,0.7)'; g.lineWidth = 2; g.beginPath(); for (let k = 0; k < 6; k++) { const a = k * Math.PI / 3 + t * 0.3; g.lineTo(p.x + Math.cos(a) * (p.r + 5), p.y + Math.sin(a) * (p.r + 5)); } g.closePath(); g.stroke(); }
     }
@@ -706,12 +752,72 @@
     let px = (W - tw) / 2; const py = H - h - 16 * UI;
     opts.forEach((v, i) => { button('pct' + i, px, py, w, h, Math.round(v * 100) + '%', { val: v, active: pct === v, fs: 16 }); px += w + gap; });
     if (state === 'play') {
-      const aw = 190 * UI, ah = 40 * UI, ax = (W - aw) / 2, ay = py - ah - 12 * UI;
+      const aw = 190 * UI, ah = 38 * UI, ax = (W - aw) / 2, ay = by + bh + 30 * UI;
       if (!headStart && time < 8) adBtn('ad_head', 'head_start', ax, ay, aw, ah, '▶ Head start +30');
       else if (!reinforced && time > 20 && tot[1] / sum < 0.3) adBtn('ad_reinf', 'reinforce', ax, ay, aw, ah, '▶ Reinforcements!');
     }
   }
 
+  function drawEmblem(em, x, y, r, col) {
+    g.save(); g.translate(x, y); g.fillStyle = col; g.strokeStyle = col; g.lineWidth = Math.max(1.5, r * 0.25); g.beginPath();
+    const star = (n, r1, r2) => { for (let i = 0; i < n * 2; i++) { const a = -Math.PI / 2 + i * Math.PI / n, rr = i % 2 ? r2 : r1; g.lineTo(Math.cos(a) * rr, Math.sin(a) * rr); } g.closePath(); g.fill(); };
+    if (em === 'bee') { g.ellipse(0, 0, r, r * 0.7, 0, 0, Math.PI * 2); g.fill(); g.fillStyle = 'rgba(0,0,0,0.35)'; g.fillRect(-r * 0.2, -r * 0.7, r * 0.25, r * 1.4); }
+    else if (em === 'leaf') { g.ellipse(0, 0, r * 0.55, r, 0.6, 0, Math.PI * 2); g.fill(); }
+    else if (em === 'spark' || em === 'star') star(em === 'star' ? 5 : 4, r, r * 0.4);
+    else if (em === 'flake') { for (let i = 0; i < 3; i++) { g.save(); g.rotate(i * Math.PI / 3); g.moveTo(0, -r); g.lineTo(0, r); g.restore(); } g.stroke(); }
+    else if (em === 'drop') { g.moveTo(0, -r); g.quadraticCurveTo(r, r * 0.3, 0, r); g.quadraticCurveTo(-r, r * 0.3, 0, -r); g.fill(); }
+    else if (em === 'dot3') { for (let i = 0; i < 3; i++) { g.beginPath(); g.arc(Math.cos(i * 2.1) * r * 0.55, Math.sin(i * 2.1) * r * 0.55, r * 0.35, 0, Math.PI * 2); g.fill(); } }
+    else if (em === 'bolt') { g.moveTo(r * 0.2, -r); g.lineTo(-r * 0.5, r * 0.1); g.lineTo(0, r * 0.1); g.lineTo(-r * 0.2, r); g.lineTo(r * 0.5, -r * 0.1); g.lineTo(0, -r * 0.1); g.closePath(); g.fill(); }
+    else if (em === 'moon') { g.arc(0, 0, r, 0.6, Math.PI * 2 - 0.6); g.arc(r * 0.45, 0, r * 0.7, Math.PI * 2 - 0.9, 0.9, true); g.fill(); }
+    else if (em === 'wing') { g.ellipse(-r * 0.45, 0, r * 0.5, r * 0.9, -0.5, 0, Math.PI * 2); g.ellipse(r * 0.45, 0, r * 0.5, r * 0.9, 0.5, 0, Math.PI * 2); g.fill(); }
+    else if (em === 'ring') { g.arc(0, 0, r * 0.8, 0, Math.PI * 2); g.stroke(); }
+    else if (em === 'cloud') { g.arc(-r * 0.4, r * 0.1, r * 0.5, 0, Math.PI * 2); g.arc(r * 0.3, 0, r * 0.6, 0, Math.PI * 2); g.fill(); }
+    else if (em === 'comet') { g.arc(r * 0.4, -r * 0.4, r * 0.45, 0, Math.PI * 2); g.fill(); g.beginPath(); g.moveTo(r * 0.1, -r * 0.1); g.lineTo(-r, r); g.stroke(); }
+    else if (em === 'crown') { g.moveTo(-r, r * 0.5); g.lineTo(-r, -r * 0.4); g.lineTo(-r * 0.5, 0); g.lineTo(0, -r * 0.7); g.lineTo(r * 0.5, 0); g.lineTo(r, -r * 0.4); g.lineTo(r, r * 0.5); g.closePath(); g.fill(); }
+    else { g.arc(0, 0, r * 0.6, 0, Math.PI * 2); g.fill(); }
+    g.restore();
+  }
+  function drawSpecies() {
+    overlay(0.8);
+    const pw = Math.min(W - 16, 760 * UI), px = (W - pw) / 2, py = 60 * UI, ph = H - 70 * UI;
+    rbox(px, py, pw, ph, 18, 'rgba(10,16,40,0.95)', 'rgba(63,208,255,0.4)');
+    text('MY SWARMS', W / 2, py + 28 * UI, 24 * UI, '#3fd0ff', 900);
+    dustIcon(px + 24 * UI, py + 28 * UI, 9 * UI); text(String(meta.dust), px + 38 * UI, py + 29 * UI, 16 * UI, '#ffe07a', 800, 'left');
+    button('back', px + pw - 86 * UI, py + 10 * UI, 74 * UI, 34 * UI, 'BACK', { fs: 14 });
+    const cols = W > H ? 5 : 4, rows = Math.ceil(SPECIES.length / cols), gap = 6, dh = 112 * UI;
+    const cw = (pw - 20 - gap * (cols - 1)) / cols, ch = Math.min(110 * UI, (ph - 56 * UI - dh - gap * rows) / rows);
+    const sel = spSel;
+    SPECIES.forEach((q, i) => {
+      const x = px + 10 + (i % cols) * (cw + gap), y = py + 52 * UI + Math.floor(i / cols) * (ch + gap), lv = spLv(q.id), on = meta.sel === q.id;
+      btn('spc_' + q.id, x, y, cw, ch, '');
+      rbox(x, y, cw, ch, 10, q.id === sel ? 'rgba(63,208,255,0.22)' : 'rgba(255,255,255,0.06)', on ? '#7cf06b' : q.id === sel ? '#3fd0ff' : 'rgba(255,255,255,0.12)');
+      const r = Math.min(cw, ch) * 0.24, cx = x + cw / 2, cy = y + ch * 0.4;
+      const gl = g.createRadialGradient(cx - r * 0.3, cy - r * 0.3, r * 0.1, cx, cy, r); gl.addColorStop(0, '#fff'); gl.addColorStop(1, lv ? q.col : '#3a4058');
+      g.fillStyle = gl; g.beginPath(); g.arc(cx, cy, r, 0, Math.PI * 2); g.fill();
+      drawEmblem(q.em, cx, cy, r * 0.5, lv ? 'rgba(10,20,50,0.75)' : 'rgba(255,255,255,0.3)');
+      let fz = Math.min(12 * UI, ch * 0.12); g.font = `700 ${fz}px system-ui`; while (g.measureText(q.name).width > cw - 6 && fz > 7) { fz *= 0.92; g.font = `700 ${fz}px system-ui`; }
+      text(q.name, cx, y + ch * 0.8, fz, lv ? '#fff' : 'rgba(255,255,255,0.45)', 700);
+      if (lv) text('★' + lv, x + 14 * UI, y + 11 * UI, 10 * UI, '#ffd24a', 800);
+      if (on) text('✓', x + cw - 12 * UI, y + 12 * UI, 14 * UI, '#7cf06b', 900);
+    });
+    // details
+    const q = spById(sel), lv = spLv(q.id), dy = py + ph - dh - 6;
+    rbox(px + 10, dy, pw - 20, dh, 12, 'rgba(255,255,255,0.06)');
+    text(q.name + (lv ? '  ★' + lv : ''), px + 24, dy + 22 * UI, 17 * UI, q.col, 800, 'left');
+    text(spPerkTxt[q.perk](spVal(q, Math.max(1, lv))) + (lv && lv < SP_MAX ? '  →  ' + spPerkTxt[q.perk](spVal(q, lv + 1)).match(/[0-9]+/)[0] : ''), px + 24, dy + 46 * UI, 13 * UI, 'rgba(255,255,255,0.75)', 600, 'left');
+    const bw = Math.min(170 * UI, (pw - 60) / 3), bh = 38 * UI, by = dy + dh - bh - 10 * UI;
+    if (!lv) {
+      if (q.stars) { const ok = starTotal() >= q.stars; if (ok) button('spbuy', px + 24, by, bw, bh, 'JOIN!', { primary: true, fs: 15 }); else text('★ ' + starTotal() + ' / ' + q.stars + ' stars', px + 24, by + bh / 2, 14 * UI, '#ffd24a', 700, 'left'); }
+      else button('spbuy', px + 24, by, bw, bh, '✦ ' + q.price, { primary: meta.dust >= q.price, disabled: meta.dust < q.price, fs: 15 });
+      adBtn('ad_trysp', 'try_swarm', px + 34 + bw, by, bw, bh, '▶ Try 1 level', 14);
+    } else {
+      if (meta.sel === q.id) text('Your swarm ✓', px + 24, by + bh / 2, 15 * UI, '#7cf06b', 800, 'left');
+      else button('spsel', px + 24, by, bw, bh, 'CHOOSE', { primary: true, fs: 15 });
+      if (lv < SP_MAX) { const c = spCost(q, lv); button('spup', px + 34 + bw, by, bw, bh, '★' + (lv + 1) + ' ✦ ' + c, { primary: meta.dust >= c, disabled: meta.dust < c, fs: 14 }); }
+      else text('MAX ★', px + 34 + bw + bw / 2, by + bh / 2, 15 * UI, '#7cf06b', 900);
+    }
+  }
+  let spSel = 'nova';
   function adBtn(id, placement, x, y, w, h, label, fs) {
     if (!Ads.canShow(placement)) { const cd = Ads.cooldownLeft(placement); if (cd > 0 && fs === 'cd') { rbox(x, y, w, h, Math.min(14, h / 2), 'rgba(255,255,255,0.06)'); text('▶ ' + Math.floor(cd / 60) + ':' + String(cd % 60).padStart(2, '0'), x + w / 2, y + h / 2 + 1, 15 * UI, 'rgba(255,255,255,0.5)'); } return false; }
     btn(id, x, y, w, h, label, { placement });
@@ -769,12 +875,14 @@
     button('levels', bx, by + bh + 16 * UI, hw, 44 * UI, 'LEVELS', { fs: 16 });
     button('upgrades', bx + hw + 10 * UI, by + bh + 16 * UI, hw, 44 * UI, 'UPGRADES', { fs: 15 });
     if (upAny()) { g.fillStyle = '#ff5470'; g.beginPath(); g.arc(bx + bw - 4, by + bh + 18 * UI, 6 * UI, 0, Math.PI * 2); g.fill(); }
-    const gy = by + bh + 70 * UI;
+    button('species', bx + 30 * UI, by + bh + 66 * UI, bw - 60 * UI, 40 * UI, 'MY SWARMS', { fs: 15 });
+    if (SPECIES.some(q => !spLv(q.id) && (q.stars ? starTotal() >= q.stars : meta.dust >= q.price))) { g.fillStyle = '#ff5470'; g.beginPath(); g.arc(bx + bw - 34 * UI, by + bh + 68 * UI, 6 * UI, 0, Math.PI * 2); g.fill(); }
+    const gy = by + bh + 116 * UI;
     if (!meta.daily.claimed) button('daily', bx + 30 * UI, gy, bw - 60 * UI, 40 * UI, '🎁 Daily gift', { fs: 15 });
     else if (!meta.daily.doubled) adBtn('ad_daily', 'daily_x2', bx + 30 * UI, gy, bw - 60 * UI, 40 * UI, '▶ Gift +' + DAILY_DUST, 15);
     dustIcon(20 * UI, 32 * UI, 10 * UI); text(String(meta.dust), 36 * UI, 33 * UI, 18 * UI, '#ffe07a', 800, 'left');
     const st = Object.values(stars).reduce((a, b) => a + b, 0);
-    text('★ ' + st + ' / ' + NLEVELS * 3, W / 2, by + bh + 128 * UI, 15 * UI, '#ffd24a', 700);
+    text('★ ' + st + ' / ' + NLEVELS * 3, W / 2, by + bh + 174 * UI, 15 * UI, '#ffd24a', 700);
   }
 
   function drawLevels() {
@@ -835,7 +943,7 @@
     const dt = Math.min(0.05, (now - last) / 1000); last = now;
     if (msg) { msg.life -= dt; if (msg.life <= 0) msg = null; }
     if (!paused && !Platform.adPlaying && state !== 'paused' && state !== 'levels') {
-      if (state === 'menu' || state === 'upgrades') demoStep(dt); else update(dt);
+      if (state === 'menu' || state === 'upgrades' || state === 'species') demoStep(dt); else update(dt);
     }
     render();
     requestAnimationFrame(frame);
@@ -859,7 +967,7 @@
 
   // test hooks (harmless)
   window.__nova = {
-    meta, press: (id, b) => onButton(id, b || {}), get buttons() { return buttons.map(b => b.id); }, setState: (v) => { state = v; }, finish: (w) => finish(w), get time() { return time; },
+    SPECIES, get spSel() { return spSel; }, meta, press: (id, b) => onButton(id, b || {}), get buttons() { return buttons.map(b => b.id); }, setState: (v) => { state = v; }, finish: (w) => finish(w), get time() { return time; },
     get state() { return state; }, get result() { return result; }, get level() { return level; }, get units() { return un; }, get planets() { return planets; },
     battle: () => { planets.forEach((p, i) => { if (!p.owner) return; p.g += 160; let best = -1, bd = 1e9; planets.forEach((q, j) => { if (q.owner && q.owner !== p.owner) { const d = dist(p, q); if (d < bd) { bd = d; best = j; } } }); if (best >= 0) send(p.owner, i, best, 0.9); }); },
     start: (n) => startLevel(n), autoplay: false, hud: (v) => { noHud = !v; },
