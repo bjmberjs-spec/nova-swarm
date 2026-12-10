@@ -252,6 +252,9 @@
       p.cap = Math.round(40 + p.size * 60); p.acc = 0; p.flash = 0; p.wob = r() * 6;
     }
     if (sp.gal === 3) for (const p of planets) p.w *= 1.6;
+    // special planets (from level 11): factory / fortress / cannon / beacon
+    if (n >= 11) { const kinds = ['factory'].concat(n >= 21 ? ['fortress'] : [], n >= 31 ? ['cannon'] : [], n >= 41 ? ['beacon'] : []), ch = 0.18 + Math.min(0.22, n / 450);
+      for (const p of planets) if (!p.home && r() < ch) p.type = kinds[Math.floor(r() * kinds.length)]; }
     if (sp.gal === 5) for (const p of planets) if (!p.owner) { p.g = Math.round(p.g * 1.5); p.size = Math.min(1.6, p.size + 0.2); p.crystal = true; }
     if (sp.boss) for (const p of planets) if (p.home && p.owner >= 2 && (n === NLEVELS || p.owner === 2)) { p.queen = true; p.size = 1.9; p.g = 60 + n; p.cap = Math.round(p.cap * 2.2); }
     if (sp.boost) for (const p of planets) if (p.home && p.owner >= 2) p.g += Math.round(20 * sp.boost);
@@ -274,7 +277,7 @@
   // ---------- Units ----------
   function spawn(owner, from, to, count) {
     const p = planets[from], q = planets[to];
-    const sp = speed() * (owner === 1 ? 1 + 0.05 * upLv('eng') + spBonus('eng') / 100 : 1);
+    const sp = speed() * (p.type === 'beacon' ? 1.6 : 1) * (owner === 1 ? 1 + 0.05 * upLv('eng') + spBonus('eng') / 100 : 1);
     const dx = q.x - p.x, dy = q.y - p.y, d = Math.hypot(dx, dy) || 1;
     for (let k = 0; k < count && un < MAXU; k++) {
       const a = Math.random() * Math.PI * 2, rr = p.r * (0.6 + Math.random() * 0.6);
@@ -376,6 +379,7 @@
     udead[i] = 1;
     const o = uo[i];
     if (q.owner === o) { q.g += 1; return; }
+    if (q.type === 'fortress' && Math.random() < 0.45) { q.flash = 0.08; return; }
     if (q.owner === 1 && Math.random() < 0.04 * upLv('shell') + spBonus('shell') / 100) { q.flash = 0.1; return; }
     q.g -= 1; q.flash = 0.15;
     if (q.g < 0) {
@@ -439,7 +443,8 @@
     const sp = levelSpec(level);
     layoutPlanets(dt);
     for (const p of planets) {
-      if (p.owner) { const m = p.owner === 1 ? 1.05 * (1 + 0.06 * upLv('grow') + spBonus('grow') / 100) : (0.8 + 0.25 * sp.diff) * (1 + 0.5 * (sp.boost || 0)) * (p.queen ? 1.4 : 1), cap = p.owner === 1 ? p.cap * (1 + 0.1 * upLv('big') + spBonus('big') / 100) : p.cap; if (p.g < cap) p.g = Math.min(cap, p.g + p.size * m * dt); }
+      if (p.type === 'cannon' && p.owner) { p.ct = (p.ct || 0) - dt; if (p.ct <= 0) { p.ct = 0.35; let bi = -1, bd = (p.r * 3.2) ** 2; for (let i = 0; i < un; i++) { if (udead[i] || uo[i] === p.owner) continue; const d = (ux[i] - p.x) ** 2 + (uy[i] - p.y) ** 2; if (d < bd) { bd = d; bi = i; } } if (bi >= 0) { udead[bi] = 1; spark(ux[bi], uy[bi], uo[bi], p.owner); p.shot = { x: ux[bi], y: uy[bi], t: 0.15 }; } } if (p.shot) { p.shot.t -= dt; if (p.shot.t <= 0) p.shot = null; } }
+      if (p.owner) { const m = (p.type === 'factory' ? 1.6 : 1) * (p.owner === 1 ? 1.05 * (1 + 0.06 * upLv('grow') + spBonus('grow') / 100) : (0.8 + 0.25 * sp.diff) * (1 + 0.5 * (sp.boost || 0)) * (p.queen ? 1.4 : 1)), cap = p.owner === 1 ? p.cap * (1 + 0.1 * upLv('big') + spBonus('big') / 100) : p.cap; if (p.g < cap) p.g = Math.min(cap, p.g + p.size * m * dt); }
       p.flash = Math.max(0, p.flash - dt);
     }
     updateUnits(dt);
@@ -689,6 +694,7 @@
       g.fillStyle = '#fff'; g.font = `700 ${Math.round(Math.max(11, p.r * 0.72))}px system-ui,Segoe UI,Arial`; g.textAlign = 'center'; g.textBaseline = 'middle';
       g.fillText(Math.floor(p.g), p.x, p.y + 1);
       if (p.owner === 1 && p.r > 14) drawEmblem(spById(activeSp).em, p.x, p.y - p.r * 0.62, p.r * 0.26, 'rgba(255,255,255,0.85)');
+      if (p.type) drawPType(p, t);
       if (p.queen) { const cy = p.y - p.r - 6, cw = p.r * 0.8; g.fillStyle = '#ffd24a'; g.beginPath(); g.moveTo(p.x - cw, cy); g.lineTo(p.x - cw, cy - cw * 0.7); g.lineTo(p.x - cw * 0.5, cy - cw * 0.35); g.lineTo(p.x, cy - cw * 0.9); g.lineTo(p.x + cw * 0.5, cy - cw * 0.35); g.lineTo(p.x + cw, cy - cw * 0.7); g.lineTo(p.x + cw, cy); g.closePath(); g.fill(); }
       if (p.crystal && !p.owner) { g.strokeStyle = 'rgba(150,255,230,0.7)'; g.lineWidth = 2; g.beginPath(); for (let k = 0; k < 6; k++) { const a = k * Math.PI / 3 + t * 0.3; g.lineTo(p.x + Math.cos(a) * (p.r + 5), p.y + Math.sin(a) * (p.r + 5)); } g.closePath(); g.stroke(); }
     }
@@ -744,6 +750,7 @@
     rbox(bx - 2, by - 2, bw + 4, bh + 4, 6, 'rgba(0,0,0,0.35)');
     for (let o = 1; o < 5; o++) { if (!tot[o]) continue; const w = bw * tot[o] / sum; g.fillStyle = COLORS[o]; g.fillRect(x, by, w, bh); x += w; }
     text('Level ' + level + '  •  ' + GAL[galOf(level)].name + (level % 10 === 0 ? '  •  👑 Hive Queen' : ''), bx + bw / 2, by + bh + 14 * UI, 13 * UI, 'rgba(255,255,255,0.75)', 600);
+    if (time < 6 && state === 'play') { const ty = [...new Set(planets.filter(p => p.type).map(p => p.type))]; ty.forEach((k, i) => text(PTYPE[k], W / 2, H - 120 * UI - i * 22 * UI, 14 * UI, '#ffe07a', 700)); }
     if (time < 4 && state === 'play') { const G0 = GAL[galOf(level)]; if (level === G0.from && G0.rule) text(G0.rule, W / 2, H * 0.2, 17 * UI, '#ffe07a', 800); else if (level % 10 === 0) text('Boss level: the crowned Hive Queen grows fast!', W / 2, H * 0.2, 17 * UI, '#ffe07a', 800); }
     // pause
     button('pause', 12 * UI, 12 * UI, 40 * UI, 40 * UI, 'II', { fs: 16 });
@@ -758,6 +765,16 @@
     }
   }
 
+  const PTYPE = { factory: 'Factory: grows ships fast', fortress: 'Fortress: blocks many attackers', cannon: 'Cannon: zaps enemy ships nearby', beacon: 'Beacon: its ships fly fast' };
+  function drawPType(p, t) {
+    const y = p.y + p.r * 0.62, r = p.r * 0.24; g.save(); g.translate(p.x, y); g.fillStyle = 'rgba(255,255,255,0.85)'; g.strokeStyle = 'rgba(255,255,255,0.85)'; g.lineWidth = Math.max(1.5, r * 0.3);
+    if (p.type === 'factory') { g.rotate(t); for (let k = 0; k < 6; k++) { g.rotate(Math.PI / 3); g.fillRect(-r * 0.2, -r * 1.1, r * 0.4, r * 0.5); } g.beginPath(); g.arc(0, 0, r * 0.7, 0, Math.PI * 2); g.fill(); }
+    else if (p.type === 'fortress') { g.beginPath(); g.moveTo(-r, -r * 0.8); g.lineTo(r, -r * 0.8); g.lineTo(r, 0); g.quadraticCurveTo(r, r, 0, r * 1.2); g.quadraticCurveTo(-r, r, -r, 0); g.closePath(); g.fill(); }
+    else if (p.type === 'cannon') { g.beginPath(); g.arc(0, 0, r * 0.6, 0, Math.PI * 2); g.fill(); g.fillRect(-r * 0.2, -r * 1.3, r * 0.4, r * 0.8); }
+    else if (p.type === 'beacon') { g.beginPath(); for (let k = 0; k < 2; k++) { g.arc(0, 0, r * (0.5 + k * 0.5) + Math.sin(t * 4) * r * 0.1, -2.4, -0.7); } g.stroke(); g.beginPath(); g.arc(0, r * 0.3, r * 0.3, 0, Math.PI * 2); g.fill(); }
+    g.restore();
+    if (p.shot) { g.strokeStyle = COLORS[p.owner]; g.lineWidth = 2; g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(p.shot.x, p.shot.y); g.stroke(); }
+  }
   function drawEmblem(em, x, y, r, col) {
     g.save(); g.translate(x, y); g.fillStyle = col; g.strokeStyle = col; g.lineWidth = Math.max(1.5, r * 0.25); g.beginPath();
     const star = (n, r1, r2) => { for (let i = 0; i < n * 2; i++) { const a = -Math.PI / 2 + i * Math.PI / n, rr = i % 2 ? r2 : r1; g.lineTo(Math.cos(a) * rr, Math.sin(a) * rr); } g.closePath(); g.fill(); };
